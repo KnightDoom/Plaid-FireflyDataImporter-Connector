@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from plaid_firefly import Store, SyncError, fetch_updates, process_item
+from plaid_firefly import BalanceHistoryExporter, Store, SyncError, fetch_updates, process_item
 
 
 class FakeResponse:
@@ -87,6 +87,25 @@ class PipelineTests(unittest.TestCase):
                 with patch('plaid_firefly.fetch_updates', return_value=([TX], [], [], "c1")):
                     process_item(ITEM, db, None, FakeFirefly(), None, "id", "secret", "host", True)
                 self.assertIsNone(db.cursor("bank1"))
+
+    def test_balance_history_writes_one_file_per_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "exports" / "bank1"
+            writer = BalanceHistoryExporter({"bank1": str(destination)})
+            accounts = [
+                {"account_id": "checking", "balances": {"current": 123.45}},
+                {"account_id": "savings", "balances": {"current": 678.90}},
+            ]
+            writer.write("bank1", "2026-11-16T03:00:00Z", accounts, {"checking": 2, "savings": 1})
+            writer.write("bank1", "2026-11-17T03:00:00Z", accounts, {"checking": 0, "savings": 3})
+
+            checking = (destination / "Balance History" / "account-checking.txt").read_text()
+            self.assertEqual(checking.splitlines(), [
+                "Pull Time,Balance,New Transactions",
+                "2026-11-16T03:00:00Z,123.45,2",
+                "2026-11-17T03:00:00Z,123.45,0",
+            ])
+            self.assertTrue((destination / "Balance History" / "account-savings.txt").exists())
 
 
 if __name__ == '__main__':

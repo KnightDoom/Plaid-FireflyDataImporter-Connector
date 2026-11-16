@@ -455,10 +455,53 @@ class CsvExporter:
         return output_path
 
 
+class BalanceHistoryExporter:
+    """Append one current-balance CSV row per Plaid account and pull."""
+
+    def __init__(self, destinations: dict[str, str]):
+        if not isinstance(destinations, dict):
+            raise SyncError("IMPORTER_DESTINATIONS_JSON must be a bank-to-directory mapping")
+        self.destinations: dict[str, Path] = {}
+        for bank_key, destination in destinations.items():
+            if not isinstance(bank_key, str) or not bank_key:
+                raise SyncError("Balance history bank keys must be nonempty strings")
+            if not isinstance(destination, str) or not destination.strip() or not os.path.isabs(destination):
+                raise SyncError(f"Balance history destination for bank {bank_key!r} must be an absolute path")
+            self.destinations[bank_key] = Path(destination)
+
+    def write(self, bank_key: str, pulled_at: str, accounts: list[dict[str, Any]],
+              new_transactions: dict[str, int]) -> None:
+        destination = self.destinations.get(bank_key)
+        if destination is None:
+            raise SyncError(f"No export destination configured for bank {bank_key!r}; cannot write balance history")
+        history_dir = destination / "Balance History"
+        try:
+            history_dir.mkdir(parents=True, exist_ok=True)
+            for account in accounts:
+                account_id = str(account["account_id"])
+                balances = account.get("balances") or {}
+                output_path = history_dir / f"account-{path_component(account_id)}.txt"
+                needs_header = not output_path.exists() or output_path.stat().st_size == 0
+                with output_path.open("a", newline="", encoding="utf-8") as handle:
+                    writer = csv.writer(handle, lineterminator="\n")
+                    if needs_header:
+                        writer.writerow(["Pull Time", "Balance", "New Transactions"])
+                    writer.writerow([
+                        pulled_at,
+                        "" if balances.get("current") is None else balances["current"],
+                        new_transactions.get(account_id, 0),
+                    ])
+        except OSError as exc:
+            raise SyncError(f"Could not write balance history for bank {bank_key!r}") from exc
+        LOG.info("Wrote balance history for %d accounts in bank %s to %s",
+                 len(accounts), bank_key, history_dir)
+
+
 def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                  firefly: Firefly, exporter: CsvExporter | None, client_id: str,
                  secret: str, host: str, dry_run: bool,
-                 record_balances: bool = False) -> tuple[int, int]:
+                 record_balances: bool = False,
+                 balance_history: BalanceHistoryExporter | None = None) -> tuple[int, int]:
     item_key = item["key"]
     if not item_key.replace("-", "").replace("_", "").isalnum():
         raise SyncError("Item key should contain only letters, numbers, '_' or '-'")
@@ -548,6 +591,13 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                      len(balance_accounts), item_key, pulled_at)
         else:
             store.record_balance_snapshots(item_key, pulled_at, new_cursor, balance_accounts)
+            if balance_history is not None:
+                balance_history.write(
+                    item_key,
+                    pulled_at,
+                    balance_accounts,
+                    {account_id: len(txs) for account_id, txs in candidate.items()},
+                )
             for account in balance_accounts:
                 balances = account.get("balances") or {}
                 currency = (balances.get("iso_currency_code")
@@ -581,15 +631,19 @@ def main() -> int:
         raise SyncError("Item keys must be unique")
     with requests.Session() as session:
         firefly = Firefly(session, required("FIREFLY_URL"), required("FIREFLY_TOKEN"))
+        destinations = get_json_env("IMPORTER_DESTINATIONS_JSON", {})
+        balance_history = BalanceHistoryExporter(destinations) if record_balances and destinations else None
+        if record_balances and balance_history is None:
+            LOG.warning("IMPORTER_DESTINATIONS_JSON is empty; balance history files will not be written")
         exporter = None
         if mode == "importer":
-            exporter = CsvExporter(get_json_env("IMPORTER_DESTINATIONS_JSON", {}),
+            exporter = CsvExporter(destinations,
                                    get_json_env("IMPORTER_PROFILES_JSON", {}))
         store = Store(os.getenv("STATE_DB", "/config/state.sqlite"))
         for item in items:
             process_item(item, store, session, firefly, exporter,
                          required("PLAID_CLIENT_ID"), required("PLAID_SECRET"),
-                         PLAID_HOSTS[plaid_env], dry_run, record_balances)
+                         PLAID_HOSTS[plaid_env], dry_run, record_balances, balance_history)
     return 0
 
 

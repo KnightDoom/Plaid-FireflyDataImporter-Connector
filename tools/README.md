@@ -133,7 +133,11 @@ IMPORTER_PROFILES_JSON=...
 
 When `RECORD_ACCOUNT_BALANCES=true`, the worker records one current Plaid
 balance snapshot per account after each pull in the `balance_snapshots` table
-inside the configured `STATE_DB`, with the UTC pull time and sync cursor.
+inside the configured `STATE_DB`, with the UTC pull time and sync cursor. When
+`IMPORTER_DESTINATIONS_JSON` is configured, it also writes one
+`Balance History/account-<account-id>.txt` CSV file per account beneath the
+bank's destination directory. Each row includes the pull time, current balance,
+and count of new posted transactions selected for import.
 
 ## Load Firefly accounts
 

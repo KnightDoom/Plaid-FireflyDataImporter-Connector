@@ -25,7 +25,9 @@ repository yet. The future deployment reference is preserved under
 - After each pull, the worker records a UTC-timestamped snapshot of each Plaid
   account's current, available, and limit balances in the `balance_snapshots`
   table in `STATE_DB`. Set `RECORD_ACCOUNT_BALANCES=false` to disable the
-  additional Plaid balance request.
+  additional Plaid balance request. When `IMPORTER_DESTINATIONS_JSON` is
+  configured, it also writes one `Balance History/account-<account-id>.txt`
+  CSV file per account under each bank's destination directory.
 - Generated CSV files contain transaction data and should be treated as
   sensitive; share the output directory only with the intended importer.
 - Plaid access tokens, mappings, importer profiles, and Firefly credentials
@@ -104,6 +106,17 @@ sqlite3 ./config/state.sqlite \
 The recorded balance is Plaid's current balance at pull time. If a pull
 contains several transactions, they share that pull's snapshot; the worker
 does not claim an exact historical balance after each individual transaction.
+
+Each balance-history text file contains:
+
+```text
+Pull Time,Balance,New Transactions
+2026-11-16T03:00:00Z,1234.56,3
+```
+
+`New Transactions` counts new posted transactions selected for import during
+that pull for the account. Pending, ignored, date-filtered, and already-seen
+transactions are not counted.
 
 See [`.env.example`](.env.example) for a non-secret template. Do not commit
 `.env`, access tokens, personal access tokens, importer secrets, or raw account
