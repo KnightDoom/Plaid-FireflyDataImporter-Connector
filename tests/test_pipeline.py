@@ -93,17 +93,19 @@ class PipelineTests(unittest.TestCase):
             destination = Path(tmp) / "exports" / "bank1"
             writer = BalanceHistoryExporter({"bank1": str(destination)})
             accounts = [
-                {"account_id": "checking", "balances": {"current": 123.45}},
-                {"account_id": "savings", "balances": {"current": 678.90}},
+                {"account_id": "checking", "type": "depository", "subtype": "checking",
+                 "balances": {"current": 123.45, "iso_currency_code": "CAD"}},
+                {"account_id": "savings", "type": "depository", "subtype": "savings",
+                 "balances": {"current": 678.90, "iso_currency_code": "CAD"}},
             ]
             writer.write("bank1", "2026-11-16T03:00:00Z", accounts, {"checking": 2, "savings": 1})
             writer.write("bank1", "2026-11-17T03:00:00Z", accounts, {"checking": 0, "savings": 3})
 
             checking = (destination / "Balance History" / "account-checking.txt").read_text()
             self.assertEqual(checking.splitlines(), [
-                "Pull Time,Balance,New Transactions",
-                "2026-11-16T03:00:00Z,123.45,2",
-                "2026-11-17T03:00:00Z,123.45,0",
+                "Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions",
+                "2026-11-16T03:00:00Z,123.45,CAD,depository,checking,2",
+                "2026-11-17T03:00:00Z,123.45,CAD,depository,checking,0",
             ])
             self.assertTrue((destination / "Balance History" / "account-savings.txt").exists())
 

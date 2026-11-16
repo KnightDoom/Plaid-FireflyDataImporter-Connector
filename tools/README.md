@@ -137,7 +137,8 @@ inside the configured `STATE_DB`, with the UTC pull time and sync cursor. When
 `IMPORTER_DESTINATIONS_JSON` is configured, it also writes one
 `Balance History/account-<account-id>.txt` CSV file per account beneath the
 bank's destination directory. Each row includes the pull time, current balance,
-and count of new posted transactions selected for import.
+currency code, Plaid account type/subtype, and count of new posted transactions
+selected for import.
 
 ## Load Firefly accounts
 

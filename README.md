@@ -100,7 +100,7 @@ SQLite, for example:
 
 ```sh
 sqlite3 ./config/state.sqlite \
-  'SELECT pulled_at, item_key, account_id, current_balance, available_balance, currency_code FROM balance_snapshots ORDER BY pulled_at;'
+  'SELECT pulled_at, item_key, account_id, current_balance, available_balance, currency_code, account_type, account_subtype FROM balance_snapshots ORDER BY pulled_at;'
 ```
 
 The recorded balance is Plaid's current balance at pull time. If a pull
@@ -110,13 +110,13 @@ does not claim an exact historical balance after each individual transaction.
 Each balance-history text file contains:
 
 ```text
-Pull Time,Balance,New Transactions
-2026-11-16T03:00:00Z,1234.56,3
+Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions
+2026-11-16T03:00:00Z,1234.56,CAD,credit,credit card,3
 ```
 
-`New Transactions` counts new posted transactions selected for import during
-that pull for the account. Pending, ignored, date-filtered, and already-seen
-transactions are not counted.
+`Account Type` and `Account Subtype` come from Plaid. `New Transactions` counts
+new posted transactions selected for import during that pull for the account.
+Pending, ignored, date-filtered, and already-seen transactions are not counted.
 
 See [`.env.example`](.env.example) for a non-secret template. Do not commit
 `.env`, access tokens, personal access tokens, importer secrets, or raw account

@@ -152,7 +152,15 @@ class Store:
             current_balance TEXT,
             available_balance TEXT,
             balance_limit TEXT,
-            currency_code TEXT)""")
+            currency_code TEXT,
+            account_type TEXT,
+            account_subtype TEXT)""")
+        existing_balance_columns = {
+            row[1] for row in self.db.execute("PRAGMA table_info(balance_snapshots)")
+        }
+        for column in ("account_type", "account_subtype"):
+            if column not in existing_balance_columns:
+                self.db.execute(f"ALTER TABLE balance_snapshots ADD COLUMN {column} TEXT")
         self.db.execute("""CREATE INDEX IF NOT EXISTS balance_snapshots_lookup
             ON balance_snapshots(item_key, account_id, pulled_at)""")
         self.db.commit()
@@ -196,6 +204,8 @@ class Store:
                 None if balances.get("available") is None else str(balances["available"]),
                 None if balances.get("limit") is None else str(balances["limit"]),
                 currency,
+                account.get("type"),
+                account.get("subtype"),
             ))
         if not rows:
             return
@@ -203,7 +213,8 @@ class Store:
             self.db.executemany("""INSERT INTO balance_snapshots (
                 item_key, account_id, pulled_at, pull_cursor, account_name,
                 official_name, current_balance, available_balance, balance_limit,
-                currency_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+                currency_code, account_type, account_subtype)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
 
     def close(self) -> None:
         self.db.close()
@@ -485,10 +496,18 @@ class BalanceHistoryExporter:
                 with output_path.open("a", newline="", encoding="utf-8") as handle:
                     writer = csv.writer(handle, lineterminator="\n")
                     if needs_header:
-                        writer.writerow(["Pull Time", "Balance", "New Transactions"])
+                        writer.writerow([
+                            "Pull Time", "Balance", "Currency Code", "Account Type",
+                            "Account Subtype", "New Transactions",
+                        ])
+                    currency = (balances.get("iso_currency_code")
+                                or balances.get("unofficial_currency_code") or "")
                     writer.writerow([
                         pulled_at,
                         "" if balances.get("current") is None else balances["current"],
+                        currency,
+                        account.get("type") or "",
+                        account.get("subtype") or "",
                         new_transactions.get(account_id, 0),
                     ])
         except OSError as exc:
