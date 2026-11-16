@@ -156,8 +156,8 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <div class="intro">
       <h1>Plaid → Firefly .env generator</h1>
-      <p>Build the JSON values used by <code>.env</code> for this connector. This is a standalone page: save it locally or open it directly from the repository with <code>file://</code>. It does not contact Plaid, Firefly, or any other server.</p>
-      <div class="notice"><p><strong>Keep this page private.</strong> Plaid and Firefly credentials, account mappings, and tokens are sensitive. Account lookup sends them directly from your browser to the selected service, so only use this page on a trusted machine.</p></div>
+      <p>Build the JSON values used by <code>.env</code> for this connector. This is a standalone page: save it locally or open it directly from the repository with <code>file://</code>. Account lookups are optional and use Firefly directly or the local Plaid proxy.</p>
+      <div class="notice"><p><strong>Keep this page private.</strong> Plaid and Firefly credentials, account mappings, and tokens are sensitive. Firefly lookup sends credentials to the configured Firefly URL; Plaid lookup sends them to the local proxy, which forwards them to Plaid over HTTPS. Only use this page on a trusted machine.</p></div>
     </div>
 
     <section class="section" id="runtime-settings">
@@ -192,6 +192,10 @@
           <option value="WARNING">WARNING</option>
           <option value="ERROR">ERROR</option>
           <option value="CRITICAL">CRITICAL</option>
+        </select></label>
+        <label><span>RECORD_ACCOUNT_BALANCES</span><select data-runtime="RECORD_ACCOUNT_BALANCES">
+          <option value="true" selected>true</option>
+          <option value="false">false</option>
         </select></label>
         <label><span>IMPORT_START_DATE <em>(optional)</em></span><input data-runtime="IMPORT_START_DATE" type="date"></label>
       </div>
@@ -322,7 +326,7 @@
       const toast = document.getElementById("toast");
       const RUNTIME_ENV_NAMES = [
         "PLAID_ENV", "PLAID_CLIENT_ID", "PLAID_SECRET", "FIREFLY_URL", "FIREFLY_TOKEN",
-        "MODE", "DRY_RUN", "LOG_LEVEL", "IMPORT_START_DATE"
+        "MODE", "DRY_RUN", "LOG_LEVEL", "RECORD_ACCOUNT_BALANCES", "IMPORT_START_DATE"
       ];
       const JSON_ENV_NAMES = ["PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON"];
       const PLAID_PROXY_URL = "http://127.0.0.1:8765/plaid/accounts";

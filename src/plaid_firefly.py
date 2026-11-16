@@ -16,7 +16,7 @@ import re
 import sqlite3
 import sys
 from decimal import Decimal
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +104,35 @@ def fetch_updates(session: requests.Session, item: dict[str, Any], client_id: st
     raise SyncError("Plaid pagination repeatedly mutated; cursor remains unchanged")
 
 
+def fetch_balances(session: requests.Session, item: dict[str, Any], client_id: str,
+                   secret: str, host: str) -> list[dict[str, Any]]:
+    """Fetch the current balances for every account on a Plaid Item."""
+    payload = {
+        "client_id": client_id,
+        "secret": secret,
+        "access_token": item["access_token"],
+    }
+    try:
+        response = session.post(f"{host}/accounts/balance/get", json=payload, timeout=45)
+    except requests.RequestException as exc:
+        raise SyncError("Plaid balance request failed") from exc
+    if response.status_code != 200:
+        try:
+            code = response.json().get("error_code", "UNKNOWN")
+        except ValueError:
+            code = "UNKNOWN"
+        raise SyncError(f"Plaid balance request failed with HTTP {response.status_code} ({code})")
+    try:
+        accounts = response.json()["accounts"]
+    except (KeyError, ValueError, TypeError) as exc:
+        raise SyncError("Plaid returned an invalid balance response") from exc
+    if not isinstance(accounts, list):
+        raise SyncError("Plaid returned an invalid balance account list")
+    if any(not isinstance(account, dict) or not account.get("account_id") for account in accounts):
+        raise SyncError("Plaid returned a balance account without an account ID")
+    return accounts
+
+
 class Store:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, timeout=30)
@@ -112,6 +141,20 @@ class Store:
         self.db.execute("""CREATE TABLE IF NOT EXISTS ledger (
             external_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
             status TEXT NOT NULL, firefly_group_id TEXT)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS balance_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_key TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            pulled_at TEXT NOT NULL,
+            pull_cursor TEXT NOT NULL,
+            account_name TEXT,
+            official_name TEXT,
+            current_balance TEXT,
+            available_balance TEXT,
+            balance_limit TEXT,
+            currency_code TEXT)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS balance_snapshots_lookup
+            ON balance_snapshots(item_key, account_id, pulled_at)""")
         self.db.commit()
 
     def cursor(self, key: str) -> str | None:
@@ -134,6 +177,33 @@ class Store:
         with self.db:
             self.db.execute("""INSERT INTO cursors(item_key, cursor) VALUES (?, ?)
                 ON CONFLICT(item_key) DO UPDATE SET cursor=excluded.cursor""", (item_key, cursor))
+
+    def record_balance_snapshots(self, item_key: str, pulled_at: str, pull_cursor: str,
+                                 accounts: list[dict[str, Any]]) -> None:
+        rows = []
+        for account in accounts:
+            balances = account.get("balances") or {}
+            currency = (balances.get("iso_currency_code")
+                        or balances.get("unofficial_currency_code"))
+            rows.append((
+                item_key,
+                str(account.get("account_id", "")),
+                pulled_at,
+                pull_cursor,
+                account.get("name"),
+                account.get("official_name"),
+                None if balances.get("current") is None else str(balances["current"]),
+                None if balances.get("available") is None else str(balances["available"]),
+                None if balances.get("limit") is None else str(balances["limit"]),
+                currency,
+            ))
+        if not rows:
+            return
+        with self.db:
+            self.db.executemany("""INSERT INTO balance_snapshots (
+                item_key, account_id, pulled_at, pull_cursor, account_name,
+                official_name, current_balance, available_balance, balance_limit,
+                currency_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
 
     def close(self) -> None:
         self.db.close()
@@ -387,7 +457,8 @@ class CsvExporter:
 
 def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                  firefly: Firefly, exporter: CsvExporter | None, client_id: str,
-                 secret: str, host: str, dry_run: bool) -> tuple[int, int]:
+                 secret: str, host: str, dry_run: bool,
+                 record_balances: bool = False) -> tuple[int, int]:
     item_key = item["key"]
     if not item_key.replace("-", "").replace("_", "").isalnum():
         raise SyncError("Item key should contain only letters, numbers, '_' or '-'")
@@ -469,6 +540,21 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
             review += 1
             if not dry_run:
                 store.mark(ext_id, known[0], "review_removed")
+    if record_balances:
+        pulled_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        balance_accounts = fetch_balances(session, item, client_id, secret, host)
+        if dry_run:
+            LOG.info("DRY RUN: fetched %d account balances for item %s at %s",
+                     len(balance_accounts), item_key, pulled_at)
+        else:
+            store.record_balance_snapshots(item_key, pulled_at, new_cursor, balance_accounts)
+            for account in balance_accounts:
+                balances = account.get("balances") or {}
+                currency = (balances.get("iso_currency_code")
+                            or balances.get("unofficial_currency_code") or "")
+                LOG.info("Item %s balance snapshot at %s: account %s current=%s %s",
+                         item_key, pulled_at, account.get("account_id", ""),
+                         balances.get("current"), currency)
     if not dry_run:
         store.advance(item_key, new_cursor)
     LOG.info("Item %s finished: %d imported, %d review flags, cursor %s",
@@ -486,6 +572,7 @@ def main() -> int:
     if mode not in ("direct", "importer"):
         raise SyncError("MODE must be direct or importer")
     dry_run = os.getenv("DRY_RUN", "true").lower() in ("1", "true", "yes")
+    record_balances = os.getenv("RECORD_ACCOUNT_BALANCES", "true").lower() in ("1", "true", "yes")
     items = get_json_env("PLAID_ITEMS_JSON", {}).get("items", [])
     if not items:
         raise SyncError("PLAID_ITEMS_JSON must define at least one linked Item")
@@ -502,7 +589,7 @@ def main() -> int:
         for item in items:
             process_item(item, store, session, firefly, exporter,
                          required("PLAID_CLIENT_ID"), required("PLAID_SECRET"),
-                         PLAID_HOSTS[plaid_env], dry_run)
+                         PLAID_HOSTS[plaid_env], dry_run, record_balances)
     return 0
 
 
