@@ -116,6 +116,19 @@
     .toast.success { color: var(--success); border-color: #9bc8ad; }
     .toast.error { color: var(--danger); border-color: #e1aaaa; }
     .profile-config { min-height: 170px; }
+    .csv-columns-panel { margin-top: 16px; }
+    .csv-columns-summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      list-style: none;
+      font-weight: 700;
+    }
+    .csv-columns-summary::-webkit-details-marker { display: none; }
+    .csv-columns-summary::before { content: "▸"; color: var(--accent); }
+    .csv-columns-panel[open] > .csv-columns-summary::before { content: "▾"; }
+    .csv-columns-summary .help { margin: 0; font-weight: 400; }
     .error-list { color: var(--danger); margin: 0 0 14px; padding-left: 22px; }
     .success { color: var(--success); font-weight: 700; min-height: 1.5em; }
     .output { min-height: 210px; }
@@ -278,6 +291,26 @@
         "external_id", "currency_code", "account_id", "account_name",
         "transaction_id", "payment_channel", "check_number", "constant", "blank"
       ];
+      const DEFAULT_PROFILE_FIELDS = CSV_FIELDS.filter((field) => field !== "constant" && field !== "blank");
+      const COLUMN_HEADERS = {
+        date: "Date",
+        authorized_date: "Authorized Date",
+        description: "Description",
+        name: "Name",
+        merchant_name: "Merchant Name",
+        original_description: "Original Description",
+        amount: "Amount",
+        amount_absolute: "Amount Absolute",
+        debit: "Debit",
+        credit: "Credit",
+        external_id: "External ID",
+        currency_code: "Currency",
+        account_id: "Account ID",
+        account_name: "Account Name",
+        transaction_id: "Transaction ID",
+        payment_channel: "Payment Channel",
+        check_number: "Check Number"
+      };
       const bankList = document.getElementById("bank-list");
       const profileList = document.getElementById("profile-list");
       const errors = document.getElementById("errors");
@@ -631,6 +664,7 @@
             amount_sign: card.querySelector("[data-amount-sign]").value,
             line_ending: card.querySelector("[data-line-ending]").value,
             include_header: card.querySelector("[data-include-header]").checked,
+            columns_open: card.querySelector(".csv-columns-panel").open,
             importer_config_text: card.querySelector("[data-importer-config]").value,
             csv_extra_fields: JSON.parse(card.dataset.csvExtras || "{}"),
             profile_extra_fields: JSON.parse(card.dataset.profileExtras || "{}"),
@@ -664,6 +698,10 @@
 
       function fieldOptions(selected) {
         return CSV_FIELDS.map((field) => `<option value="${field}"${field === selected ? " selected" : ""}>${field}</option>`).join("");
+      }
+
+      function columnHeaderForField(field) {
+        return COLUMN_HEADERS[field] || String(field || "").replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
       }
 
       function escapeHtml(value) {
@@ -743,6 +781,7 @@
           <div class="card-title">
             <h3>Importer profile</h3>
             <div class="button-row">
+              <button type="button" class="secondary small duplicate-profile">Duplicate profile</button>
               <button type="button" class="secondary small export-mock-csv">Download mock CSV</button>
               <button type="button" class="danger small remove-profile">Remove profile</button>
             </div>
@@ -763,13 +802,16 @@
             <label><span>Line ending</span><select data-line-ending><option${(values.lineEnding || "crlf") === "crlf" ? " selected" : ""}>crlf</option><option${values.lineEnding === "lf" ? " selected" : ""}>lf</option></select></label>
             <label style="padding-top: 29px;"><input data-include-header type="checkbox"${values.includeHeader === false ? "" : " checked"} style="width: auto; margin-right: 7px;">Include CSV header</label>
           </div>
-          <div class="account-list">
-            <table class="columns-table">
-              <thead><tr><th>CSV header</th><th>Field</th><th>Constant value (only for constant)</th><th></th></tr></thead>
-              <tbody></tbody>
-            </table>
-          </div>
-          <button type="button" class="secondary small add-column" style="margin-top: 12px;">Add CSV column</button>
+          <details class="csv-columns-panel"${values.columnsOpen === false ? "" : " open"}>
+            <summary class="csv-columns-summary"><span>CSV columns and headers</span><span class="help">Collapse this section when you are finished editing the columns.</span></summary>
+            <div class="account-list">
+              <table class="columns-table">
+                <thead><tr><th>Column name (CSV header)</th><th>Field</th><th>Constant value (only for constant)</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <button type="button" class="secondary small add-column" style="margin-top: 12px;">Add CSV column</button>
+          </details>
           <div class="help-callout" title="Download the mock CSV after defining the headers, import it into Firefly Data Importer, then export the resulting profile JSON for the field below.">
             <strong>Next step:</strong> Download the mock CSV, give it to Firefly Data Importer to render the profile, then paste the exported profile JSON below.
           </div>
@@ -778,24 +820,75 @@
         card.dataset.csvExtras = JSON.stringify(values.csvExtras || {});
         card.dataset.profileExtras = JSON.stringify(values.profileExtras || {});
         card.querySelector("[data-profile-name]").dataset.previousName = values.name || "";
-        (values.columns || [
-          { header: "Date", field: "date" },
-          { header: "Description", field: "description" },
-          { header: "Amount", field: "amount" },
-          { header: "Currency", field: "currency_code" },
-          { header: "External ID", field: "external_id" }
-        ]).forEach((column) => addColumn(card, column));
+        const columns = values.columns ?? DEFAULT_PROFILE_FIELDS.map((field) => ({ field }));
+        columns.forEach((column) => addColumn(card, column));
         refreshProfileOptions();
       }
 
       function addColumn(profileCard, values = {}) {
+        const field = values.field || "external_id";
+        const hasHeader = Object.prototype.hasOwnProperty.call(values, "header");
         const row = document.createElement("tr");
         row.innerHTML = `
-          <td><input data-column-header placeholder="External ID" value="${escapeHtml(values.header)}"></td>
-          <td><select data-column-field>${fieldOptions(values.field || "external_id")}</select></td>
+          <td><input data-column-header placeholder="${escapeHtml(columnHeaderForField(field))}" value="${escapeHtml(hasHeader ? values.header : columnHeaderForField(field))}"></td>
+          <td><select data-column-field>${fieldOptions(field)}</select></td>
           <td><input data-column-value placeholder="Optional constant value" value="${escapeHtml(values.value)}"></td>
           <td><button type="button" class="danger small remove-column">Remove</button></td>`;
+        row.dataset.autoHeader = !hasHeader || values.header === columnHeaderForField(field) ? "true" : "false";
+        row.querySelector("[data-column-field]").dataset.previousField = field;
         profileCard.querySelector("tbody").appendChild(row);
+      }
+
+      function updateColumnHeader(row) {
+        const fieldSelect = row.querySelector("[data-column-field]");
+        const headerInput = row.querySelector("[data-column-header]");
+        const previousField = fieldSelect.dataset.previousField || "";
+        const previousHeader = columnHeaderForField(previousField);
+        if (row.dataset.autoHeader === "true" || !headerInput.value.trim() || headerInput.value.trim() === previousHeader) {
+          headerInput.value = columnHeaderForField(fieldSelect.value);
+          row.dataset.autoHeader = "true";
+        }
+        headerInput.placeholder = columnHeaderForField(fieldSelect.value);
+        fieldSelect.dataset.previousField = fieldSelect.value;
+      }
+
+      function readProfile(card) {
+        return {
+          name: card.querySelector("[data-profile-name]").value,
+          dateFormat: card.querySelector("[data-date-format]").value,
+          delimiter: card.querySelector("[data-delimiter]").value,
+          encoding: card.querySelector("[data-encoding]").value,
+          decimal: card.querySelector("[data-decimal]").value,
+          thousands: card.querySelector("[data-thousands]").value,
+          amountSign: card.querySelector("[data-amount-sign]").value,
+          lineEnding: card.querySelector("[data-line-ending]").value,
+          includeHeader: card.querySelector("[data-include-header]").checked,
+          importerConfig: card.querySelector("[data-importer-config]").value,
+          columnsOpen: card.querySelector(".csv-columns-panel").open,
+          csvExtras: JSON.parse(card.dataset.csvExtras || "{}"),
+          profileExtras: JSON.parse(card.dataset.profileExtras || "{}"),
+          columns: Array.from(card.querySelectorAll(".columns-table tbody tr")).map((row) => ({
+            header: row.querySelector("[data-column-header]").value,
+            field: row.querySelector("[data-column-field]").value,
+            value: row.querySelector("[data-column-value]").value
+          }))
+        };
+      }
+
+      function uniqueProfileName(baseName) {
+        const names = new Set(Array.from(document.querySelectorAll(".profile-card [data-profile-name]"), (input) => input.value.trim()));
+        const base = baseName.trim() || "importer-profile";
+        let candidate = `${base}-copy`;
+        let suffix = 2;
+        while (names.has(candidate)) candidate = `${base}-copy-${suffix++}`;
+        return candidate;
+      }
+
+      function duplicateProfile(card) {
+        const values = readProfile(card);
+        values.name = uniqueProfileName(values.name);
+        addProfile(values);
+        showToast("success", `Profile duplicated as ${values.name}.`);
       }
 
       function text(card, selector) {
@@ -1106,6 +1199,7 @@
       profileList.addEventListener("click", (event) => {
         const target = event.target;
         const card = target.closest(".profile-card");
+        if (target.closest(".duplicate-profile")) duplicateProfile(card);
         if (target.closest(".export-mock-csv")) exportMockCsv(card);
         if (target.closest(".remove-profile")) {
           card.remove();
@@ -1115,6 +1209,9 @@
         if (target.closest(".remove-column")) target.closest("tr").remove();
       });
       profileList.addEventListener("change", (event) => {
+        if (event.target.matches("[data-column-field]")) {
+          updateColumnHeader(event.target.closest("tr"));
+        }
         if (event.target.matches("[data-profile-name]")) {
           const oldName = event.target.dataset.previousName || "";
           const newName = event.target.value.trim();
@@ -1123,6 +1220,11 @@
           });
           event.target.dataset.previousName = newName;
           refreshProfileOptions();
+        }
+      });
+      profileList.addEventListener("input", (event) => {
+        if (event.target.matches("[data-column-header]")) {
+          event.target.closest("tr").dataset.autoHeader = "false";
         }
       });
       document.getElementById("add-bank").addEventListener("click", () => addBank());
