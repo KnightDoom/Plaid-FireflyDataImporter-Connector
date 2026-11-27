@@ -8,6 +8,11 @@ two destinations:
 - `importer`: render bank/account-specific CSV profiles and write them to
   bank-specific directories for Firefly III Data Importer to consume.
 
+The planned next version adds a private administrator dashboard and a separate
+public, signature-verified Plaid webhook receiver. See the
+[implementation plan](PLAID_PLAN.md). The current Docker image is still the
+one-shot worker described below; the planned services are not implemented yet.
+
 Kubernetes and Flux manifests are intentionally not part of the runnable
 repository yet. The future deployment reference is preserved under
 [`docs/kubernetes-reference/`](docs/kubernetes-reference/).

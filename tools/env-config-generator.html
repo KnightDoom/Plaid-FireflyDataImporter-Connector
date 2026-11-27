@@ -210,6 +210,12 @@
         <button type="button" id="load-existing">Load JSON</button>
       </div>
       <label><span>ENV block</span><textarea id="existing-env" spellcheck="false" placeholder="Paste your .env block here"></textarea></label>
+      <details open><summary>Import a Plaid Link export</summary>
+        <p class="help">Paste the JSON or encrypted JSON from the bank-linking tool. Import replaces the bank/account section and Plaid environment; other settings and importer profiles stay in place. Access tokens are decrypted into this tab so the generator can produce your .env.</p>
+        <label><span>Plaid Link export JSON</span><textarea id="link-export-input" spellcheck="false" placeholder="Paste the complete exported JSON here"></textarea></label>
+        <label><span>Export password (encrypted JSON only)</span><input id="link-export-password" type="password" autocomplete="off"></label>
+        <button type="button" id="import-link-export" class="secondary">Import Plaid Link JSON</button>
+      </details>
       <details><summary>Load individual JSON values</summary>
       <div class="grid">
         <label class="grid-wide"><span>PLAID_ITEMS_JSON</span><textarea data-existing-json="PLAID_ITEMS_JSON" spellcheck="false" placeholder='{"items":[...]}'></textarea></label>
@@ -285,6 +291,83 @@
     <p class="footer-note">The generated CSV destination paths are container paths, such as <code>/exports/bank-one</code>. Mount the corresponding host directory into both the connector and Firefly Data Importer containers.</p>
   </main>
 
+  <script id="link-export-code">
+/* Shared local export format and password encryption. No network or storage. */
+(function (root) {
+  "use strict";
+  const FORMAT = "plaid-firefly-link";
+  const ENCRYPTED = "plaid-firefly-link-encrypted";
+  const ITERATIONS = 310000;
+  function cryptoApi() {
+    if (!root.crypto || !root.crypto.subtle) throw new Error("Password encryption requires Web Crypto. Use a current browser on localhost or open the tool locally.");
+    return root.crypto;
+  }
+  function encode(bytes) { return btoa(String.fromCharCode(...bytes)); }
+  function decode(value, max) {
+    if (typeof value !== "string" || value.length > max) throw new Error("Invalid encrypted export.");
+    return Uint8Array.from(atob(value), c => c.charCodeAt(0));
+  }
+  async function key(password, salt, usage) {
+    if (!password) throw new Error("Enter the export password.");
+    const api = cryptoApi();
+    const material = await api.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+    return api.subtle.deriveKey({name:"PBKDF2", salt, iterations:ITERATIONS, hash:"SHA-256"}, material,
+      {name:"AES-GCM", length:256}, false, [usage]);
+  }
+  async function encrypt(document, password) {
+    if (password.length < 12) throw new Error("Use an export password of at least 12 characters.");
+    const api = cryptoApi(), salt = api.getRandomValues(new Uint8Array(16)), iv = api.getRandomValues(new Uint8Array(12));
+    const ciphertext = await api.subtle.encrypt({name:"AES-GCM", iv}, await key(password, salt, "encrypt"),
+      new TextEncoder().encode(JSON.stringify(document)));
+    // Chunk encoding avoids argument-stack limits for profiles with many accounts.
+    const bytes = new Uint8Array(ciphertext); let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return {format:ENCRYPTED, version:1, cipher:"AES-256-GCM", kdf:"PBKDF2-SHA256", iterations:ITERATIONS,
+      salt:encode(salt), iv:encode(iv), ciphertext:btoa(binary)};
+  }
+  async function decrypt(envelope, password) {
+    if (envelope.version !== 1 || envelope.cipher !== "AES-256-GCM" || envelope.kdf !== "PBKDF2-SHA256" || envelope.iterations !== ITERATIONS)
+      throw new Error("Unsupported encrypted export version or encryption settings.");
+    try {
+      const salt = decode(envelope.salt, 32), iv = decode(envelope.iv, 24), ciphertext = decode(envelope.ciphertext, 8000000);
+      if (salt.length !== 16 || iv.length !== 12 || ciphertext.length < 16) throw new Error();
+      const data = await cryptoApi().subtle.decrypt({name:"AES-GCM", iv}, await key(password, salt, "decrypt"), ciphertext);
+      return JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(data));
+    } catch (_) { throw new Error("Cannot decrypt export. Check the password and make sure the complete JSON was pasted."); }
+  }
+  function normalize(document) {
+    if (!document || document.format !== FORMAT || document.version !== 1 || !["sandbox", "production"].includes(document.environment) || !Array.isArray(document.items) || !document.items.length)
+      throw new Error("Expected a version 1 Plaid Link JSON export with at least one bank.");
+    const keys = new Set();
+    const items = document.items.map(item => {
+      if (!item || !/^[A-Za-z0-9_-]{1,80}$/.test(item.key) || keys.has(item.key) || typeof item.access_token !== "string" || !item.access_token)
+        throw new Error("Export contains an invalid or duplicate bank key, or a missing access token.");
+      keys.add(item.key);
+      if (!Array.isArray(item.accounts_metadata)) throw new Error("Export is missing account metadata.");
+      const mappings = item.accounts || {}, accounts = Object.create(null);
+      const ignored = Array.isArray(item.ignore_accounts) ? item.ignore_accounts : [];
+      for (const account of item.accounts_metadata) {
+        if (!account || typeof account.account_id !== "string" || !account.account_id) throw new Error("Export contains an invalid account ID.");
+        if (ignored.includes(account.account_id)) continue;
+        const mapping = Object.prototype.hasOwnProperty.call(mappings, account.account_id) ? mappings[account.account_id] : {};
+        accounts[account.account_id] = {...mapping, currency:mapping.currency || (account.balances || {}).iso_currency_code || ""};
+      }
+      for (const [id, mapping] of Object.entries(mappings)) if (!ignored.includes(id) && !Object.prototype.hasOwnProperty.call(accounts, id)) accounts[id] = mapping;
+      return {...item, accounts, ignore_accounts:ignored};
+    });
+    return {environment:document.environment, items};
+  }
+  async function read(source, password) {
+    if (source.length > 8000000) throw new Error("Export is too large.");
+    let document;
+    try { document = JSON.parse(source); } catch (_) { throw new Error("Paste the complete JSON export."); }
+    if (document && document.format === ENCRYPTED) document = await decrypt(document, password);
+    return normalize(document);
+  }
+  root.LinkExport = {encrypt, read, normalize};
+})(globalThis);
+
+</script>
   <script>
     (() => {
       "use strict";
@@ -740,6 +823,7 @@
           </div>
           <button type="button" class="secondary small add-account" style="margin-top: 12px;">Add account</button>`;
         bankList.appendChild(card);
+        if (values.plaidAccounts) plaidAccountsByBank.set(card, values.plaidAccounts);
         (values.accounts || [{}]).forEach((account) => addAccount(card, account));
       }
 
@@ -1234,6 +1318,38 @@
       document.getElementById("add-bank").addEventListener("click", () => addBank());
       document.getElementById("add-profile").addEventListener("click", () => addProfile());
       document.getElementById("load-firefly-accounts").addEventListener("click", loadFireflyAccounts);
+      document.getElementById("import-link-export").addEventListener("click", async () => {
+        const button = document.getElementById("import-link-export");
+        button.disabled = true;
+        try {
+          const imported = await LinkExport.read(document.getElementById("link-export-input").value,
+            document.getElementById("link-export-password").value);
+          const destinations = new Map(Array.from(bankList.querySelectorAll(".bank-card"), card =>
+            [text(card, "[data-bank-key]"), text(card, "[data-destination]")]));
+          const banks = imported.items.map(item => ({
+            key: item.key, accessToken: item.access_token,
+            destination: destinations.get(item.key) || `/exports/${item.key}`,
+            ignored: item.ignore_accounts.join(", "),
+            plaidAccounts: item.accounts_metadata.map(account => ({id: account.account_id,
+              name: account.name || account.official_name || "Unnamed account",
+              currency: (account.balances || {}).iso_currency_code || ""})),
+            accounts: Object.entries(item.accounts).map(([id, mapping]) => ({id,
+              fireflyId: mapping.firefly_account_id, currency: mapping.currency, profile: mapping.importer_profile}))
+          }));
+          bankList.replaceChildren();
+          banks.forEach(bank => addBank(bank));
+          loadRuntimeSettings({PLAID_ENV: imported.environment});
+          document.getElementById("link-export-password").value = "";
+          document.getElementById("link-export-input").value = "";
+          document.getElementById("load-status").textContent = "Bank export imported. Review Firefly account IDs, currencies, destinations and importer profiles, then generate your .env.";
+          showToast("success", "Plaid Link accounts imported.");
+          addLog("INFO", "Plaid Link export imported into bank and account fields.");
+        } catch (error) {
+          // Never include pasted data or decrypted values in diagnostic logs.
+          document.getElementById("load-status").textContent = error.message;
+          showToast("error", "Could not import Plaid Link export.");
+        } finally { button.disabled = false; }
+      });
       document.getElementById("load-existing").addEventListener("click", loadExisting);
       document.getElementById("generate").addEventListener("click", generate);
       document.getElementById("copy").addEventListener("click", copyOutput);

@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Add a bank account · Plaid / Firefly</title>
+  <style>
+    :root{color-scheme:light;--ink:#17212b;--muted:#526474;--line:#d9e0e6;--accent:#1769aa}
+    *{box-sizing:border-box}body{margin:0;background:#f4f7f9;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+    main{max-width:1080px;margin:auto;padding:32px 20px 60px}h1,h2{line-height:1.2}h1{margin-bottom:8px}h2{font-size:1.25rem}
+    p,.help{color:var(--muted)}.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:22px;margin-top:20px}
+    .notice{background:#eaf4fc;border-left:4px solid var(--accent);padding:14px 18px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+    label{display:block;font-weight:600}input,select,button{font:inherit;border-radius:7px;padding:10px;width:100%;border:1px solid #b9c5cf}
+    input,select{margin-top:5px}button{width:auto;background:var(--accent);color:white;font-weight:650;cursor:pointer;border:0}
+    button.secondary{background:#e8eef3;color:var(--ink)}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #80b9e4;outline-offset:2px}
+    .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:18px}.help{font-size:.9rem;font-weight:400;margin:6px 0}
+    #status{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;border:1px solid var(--line);border-radius:8px;background:white;margin-top:20px}
+    #status[data-error=true]{border-color:#b62e37;color:#9d2129}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:850px}td,th{text-align:left;padding:12px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+    td input{min-width:110px}td:first-child{max-width:300px}code{overflow-wrap:anywhere}.small{font-size:.9rem}input[type=checkbox]{width:auto;min-width:auto}a{color:#125c99}#connections>article{border-top:1px solid var(--line);margin-top:24px;padding-top:12px}
+    @media(max-width:650px){.grid{grid-template-columns:1fr}main{padding:20px 12px}.panel{padding:16px}h1{font-size:1.8rem}}
+  </style>
+  <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js" defer></script>
+  <script id="link-export-code">
+/* Shared local export format and password encryption. No network or storage. */
+(function (root) {
+  "use strict";
+  const FORMAT = "plaid-firefly-link";
+  const ENCRYPTED = "plaid-firefly-link-encrypted";
+  const ITERATIONS = 310000;
+  function cryptoApi() {
+    if (!root.crypto || !root.crypto.subtle) throw new Error("Password encryption requires Web Crypto. Use a current browser on localhost or open the tool locally.");
+    return root.crypto;
+  }
+  function encode(bytes) { return btoa(String.fromCharCode(...bytes)); }
+  function decode(value, max) {
+    if (typeof value !== "string" || value.length > max) throw new Error("Invalid encrypted export.");
+    return Uint8Array.from(atob(value), c => c.charCodeAt(0));
+  }
+  async function key(password, salt, usage) {
+    if (!password) throw new Error("Enter the export password.");
+    const api = cryptoApi();
+    const material = await api.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+    return api.subtle.deriveKey({name:"PBKDF2", salt, iterations:ITERATIONS, hash:"SHA-256"}, material,
+      {name:"AES-GCM", length:256}, false, [usage]);
+  }
+  async function encrypt(document, password) {
+    if (password.length < 12) throw new Error("Use an export password of at least 12 characters.");
+    const api = cryptoApi(), salt = api.getRandomValues(new Uint8Array(16)), iv = api.getRandomValues(new Uint8Array(12));
+    const ciphertext = await api.subtle.encrypt({name:"AES-GCM", iv}, await key(password, salt, "encrypt"),
+      new TextEncoder().encode(JSON.stringify(document)));
+    // Chunk encoding avoids argument-stack limits for profiles with many accounts.
+    const bytes = new Uint8Array(ciphertext); let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return {format:ENCRYPTED, version:1, cipher:"AES-256-GCM", kdf:"PBKDF2-SHA256", iterations:ITERATIONS,
+      salt:encode(salt), iv:encode(iv), ciphertext:btoa(binary)};
+  }
+  async function decrypt(envelope, password) {
+    if (envelope.version !== 1 || envelope.cipher !== "AES-256-GCM" || envelope.kdf !== "PBKDF2-SHA256" || envelope.iterations !== ITERATIONS)
+      throw new Error("Unsupported encrypted export version or encryption settings.");
+    try {
+      const salt = decode(envelope.salt, 32), iv = decode(envelope.iv, 24), ciphertext = decode(envelope.ciphertext, 8000000);
+      if (salt.length !== 16 || iv.length !== 12 || ciphertext.length < 16) throw new Error();
+      const data = await cryptoApi().subtle.decrypt({name:"AES-GCM", iv}, await key(password, salt, "decrypt"), ciphertext);
+      return JSON.parse(new TextDecoder("utf-8", {fatal:true}).decode(data));
+    } catch (_) { throw new Error("Cannot decrypt export. Check the password and make sure the complete JSON was pasted."); }
+  }
+  function normalize(document) {
+    if (!document || document.format !== FORMAT || document.version !== 1 || !["sandbox", "production"].includes(document.environment) || !Array.isArray(document.items) || !document.items.length)
+      throw new Error("Expected a version 1 Plaid Link JSON export with at least one bank.");
+    const keys = new Set();
+    const items = document.items.map(item => {
+      if (!item || !/^[A-Za-z0-9_-]{1,80}$/.test(item.key) || keys.has(item.key) || typeof item.access_token !== "string" || !item.access_token)
+        throw new Error("Export contains an invalid or duplicate bank key, or a missing access token.");
+      keys.add(item.key);
+      if (!Array.isArray(item.accounts_metadata)) throw new Error("Export is missing account metadata.");
+      const mappings = item.accounts || {}, accounts = Object.create(null);
+      const ignored = Array.isArray(item.ignore_accounts) ? item.ignore_accounts : [];
+      for (const account of item.accounts_metadata) {
+        if (!account || typeof account.account_id !== "string" || !account.account_id) throw new Error("Export contains an invalid account ID.");
+        if (ignored.includes(account.account_id)) continue;
+        const mapping = Object.prototype.hasOwnProperty.call(mappings, account.account_id) ? mappings[account.account_id] : {};
+        accounts[account.account_id] = {...mapping, currency:mapping.currency || (account.balances || {}).iso_currency_code || ""};
+      }
+      for (const [id, mapping] of Object.entries(mappings)) if (!ignored.includes(id) && !Object.prototype.hasOwnProperty.call(accounts, id)) accounts[id] = mapping;
+      return {...item, accounts, ignore_accounts:ignored};
+    });
+    return {environment:document.environment, items};
+  }
+  async function read(source, password) {
+    if (source.length > 8000000) throw new Error("Export is too large.");
+    let document;
+    try { document = JSON.parse(source); } catch (_) { throw new Error("Paste the complete JSON export."); }
+    if (document && document.format === ENCRYPTED) document = await decrypt(document, password);
+    return normalize(document);
+  }
+  root.LinkExport = {encrypt, read, normalize};
+})(globalThis);
+
+</script>
+</head>
+<body>
+<main>
+  <p class="small">PLAID / FIREFLY · LOCAL SETUP</p>
+  <h1>Add a bank account</h1>
+  <p>Authorize a bank, review the accounts it shares, and prepare your connector configuration.</p>
+  <div class="notice">
+    <strong id="environment">Connecting to local server…</strong>
+    <p>First select your personal finance / budgeting use case in <a href="https://dashboard.plaid.com/" target="_blank" rel="noopener noreferrer">Plaid Dashboard → Customize → Link → Data Transparency Messaging</a>. This page uses that customization; it cannot change Dashboard settings.</p>
+    <p id="settings"></p>
+  </div>
+  <section class="panel">
+    <h2>Choose a profile and bank</h2>
+    <p>This is a local administrator tool. Profiles group connections; they are not separate authenticated users. Use an opaque profile ID, not an email or other personal information.</p>
+    <form id="prepare-form">
+      <div class="grid">
+        <label>Profile ID<input id="profile" required pattern="[A-Za-z0-9_-]{1,80}" maxlength="80" placeholder="person-one" autocomplete="off"></label>
+        <label>Bank key<input id="bank" required pattern="[A-Za-z0-9_-]{1,80}" maxlength="80" placeholder="person-one-bank-one" autocomplete="off"><span class="help">Use unique keys across every profile sharing the worker’s state database.</span></label>
+        <label>Bank countries<select id="countries"><option value="CA,US">Canada and United States</option><option value="CA">Canada</option><option value="US">United States</option></select><span class="help">Must match the countries in your Dashboard customization.</span></label>
+        <label>Transaction history (days)<input id="days" type="number" min="1" max="730" value="90" required><span class="help">History availability varies by bank. This cannot be increased on an existing connection.</span></label>
+      </div>
+      <p><label><input type="checkbox" id="update"> Reconnect / update this existing profile and bank key</label></p>
+      <p class="help">Requesting Transactions provides account details and cached balances. No payments, identity verification, or live balance refresh is requested. Production connections may incur Plaid charges.</p>
+      <div class="toolbar"><button id="prepare" type="submit">Prepare bank connection</button><button id="open" type="button" disabled>Add a bank account</button><button id="list" class="secondary" type="button">Load profile connections</button></div>
+    </form>
+    <p class="help">Bank authentication happens in Plaid Link or your bank’s website. This tool does not receive your bank password.</p>
+  </section>
+  <div id="status" role="status" aria-live="polite">Start the local server with: python tools/plaid_link_server.py. Then open http://localhost:8766/plaid-link.html.</div>
+  <button id="retry-save" type="button" hidden>Retry saving this Link result</button>
+  <section class="panel">
+    <h2>Export profile for the environment configurator</h2>
+    <p>Export all saved banks in the selected profile, including unmapped accounts. JSON contains access tokens. Encrypted JSON protects them with your password; decryption happens locally in the configurator.</p>
+    <div class="grid">
+      <label>Export format<select id="export-format"><option value="encrypted">Encrypted JSON (password)</option><option value="json">JSON (plaintext, contains access tokens)</option></select></label>
+      <label>Export password<input id="export-password" type="password" autocomplete="new-password" minlength="12"><span class="help">At least 12 characters. Keep it separately from the export.</span></label>
+    </div>
+    <div class="toolbar"><button id="export-json" type="button">Export profile JSON</button><button id="copy-export" class="secondary" type="button" disabled>Copy JSON</button><button id="download-export" class="secondary" type="button" disabled>Download JSON</button><button id="clear-export" class="secondary" type="button">Clear export</button></div>
+    <label>Export JSON<textarea id="export-output" readonly spellcheck="false" style="width:100%;min-height:160px;margin-top:8px" aria-label="Export JSON"></textarea></label>
+  </section>
+  <section class="panel"><h2>Saved connections and account mappings</h2><p>Connections are stored on this computer’s server, encrypted with your Windows account. Exporting JSON explicitly brings access tokens into this tab for copying or password encryption. Save worker configuration writes a plaintext file in the ignored config folder. Keep exports private.</p><div id="connections"><p>No profile loaded.</p></div></section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let csrf = "", handler = null, active = null, busy = false, pendingExchange = null;
+const sessionKey = "plaid-firefly-link-session";
+function status(message, error=false) { $("status").textContent=message; $("status").dataset.error=String(error); }
+function profile() { const value=$("profile").value.trim(); if(!/^[A-Za-z0-9_-]{1,80}$/.test(value)) throw Error("Enter a valid profile ID."); return value; }
+async function api(path, body) {
+  const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(body)});
+  const data=await response.json(); if(!response.ok) throw Error(data.error || "Local request failed."); return data;
+}
+function clearSession() { sessionStorage.removeItem(sessionKey); active=null; $("open").disabled=true; }
+function dispose() { if(handler) { handler.destroy(); handler=null; } $("open").disabled=true; }
+async function saveLinkResult() {
+  if(!pendingExchange)return;
+  $("retry-save").disabled=true;
+  try {
+    const data=await api("/api/exchange",pendingExchange);
+    const selected=pendingExchange.profile;pendingExchange=null;$("retry-save").hidden=true;clearSession();
+    await listConnections(selected);
+    status(data.warning || "Bank saved. Review the accounts below, enter Firefly mappings, then save the worker configuration. Transactions may take a few minutes to become available.");
+  } catch(error) { $("retry-save").hidden=false;status(error.message+" Retry saving this result, or load saved connections before starting another Link session.",true); }
+  finally { $("retry-save").disabled=false; }
+}
+$("retry-save").onclick=saveLinkResult;
+async function event(name, metadata={}) {
+  if(!active) return;
+  try { await api("/api/event",{profile:active.profile,session_id:active.session_id,event:name,link_session_id:metadata.link_session_id || "",error_code:metadata.error_code || ""}); } catch { /* Do not interrupt Link for diagnostic recording. */ }
+}
+function initialize(resume=false) {
+  dispose();
+  if(!window.Plaid) throw Error("Plaid Link could not load. Check your network and reload the page.");
+  const options={token:active.link_token,
+    onLoad:()=> { $("open").disabled=false; if(resume) handler.open(); },
+    onEvent:(name,meta)=>event(name,meta),
+    onSuccess:async(public_token,metadata)=> {
+      $("open").disabled=true;
+      const saved=active;
+      status("Saving the bank connection and retrieving accounts…");
+      pendingExchange={profile:saved.profile,session_id:saved.session_id,public_token,metadata:{institution:metadata.institution,link_session_id:metadata.link_session_id}};
+      await saveLinkResult();
+    },
+    onExit:async(error,metadata)=> {
+      await event("EXIT",{...metadata,error_code:error && error.error_code});
+      clearSession();
+      status(error ? "Plaid Link: "+(error.display_message || error.error_code || "Could not complete linking")+". Prepare a new session to retry." : "Bank selection closed. Prepare a new session when ready.",Boolean(error));
+    }
+  };
+  if(resume) options.receivedRedirectUri=window.location.href;
+  handler=Plaid.create(options);
+}
+async function listConnections(selected=profile()) {
+  const data=await api("/api/connections",{profile:selected});
+  $("connections").replaceChildren();
+  if(!data.connections.length) { const p=document.createElement("p");p.textContent="No saved connections for this profile and environment.";$("connections").append(p); }
+  for(const connection of data.connections) renderConnection(connection);
+}
+function cell(row,text) { const td=document.createElement("td");td.textContent=text == null ? "—" : text;row.append(td);return td; }
+function field(td,value,label,type="text") { const input=document.createElement("input");input.type=type;input.value=value == null ? "" : value;input.setAttribute("aria-label",label);td.append(input);return input; }
+function renderConnection(c) {
+  const article=document.createElement("article"), title=document.createElement("h3"), details=document.createElement("p");
+  title.textContent=c.key+" · "+(c.institution_name || "Bank");
+  details.textContent="Item: "+c.item_id+" · Institution: "+(c.institution_id || "unavailable")+" · Profile: "+c.profile;
+  details.className="small";article.append(title,details);
+  const scroll=document.createElement("div");scroll.className="scroll";
+  const table=document.createElement("table"), head=document.createElement("thead"), header=document.createElement("tr");
+  for(const label of ["Account / Plaid ID","Cached balance","Firefly account ID","Currency","Importer profile","Ignore"]) {const th=document.createElement("th");th.textContent=label;th.scope="col";header.append(th);}
+  head.append(header);table.append(head);const tbody=document.createElement("tbody"), fields=[];
+  for(const account of c.accounts_metadata) {
+    const row=document.createElement("tr"), mapping=c.accounts[account.account_id] || {}, balances=account.balances || {};
+    const info=cell(row,(account.name || "Account")+" · "+(account.type || "")+" / "+(account.subtype || "")+" · "+(account.mask || ""));
+    const id=document.createElement("p");id.className="help";id.textContent=account.account_id;info.append(id);
+    cell(row,balances.current == null ? "Unavailable" : String(balances.current));
+    const firefly=field(cell(row,""),mapping.firefly_account_id,"Firefly account ID","number");firefly.min="1";
+    const currency=field(cell(row,""),mapping.currency || balances.iso_currency_code || "","Three-letter currency");currency.maxLength=3;
+    const importer=field(cell(row,""),mapping.importer_profile,"Importer profile (optional)");
+    const ignore=field(cell(row,""),"","Ignore this account","checkbox");ignore.checked=(c.ignore_accounts || []).includes(account.account_id);
+    fields.push({id:account.account_id,firefly,currency,importer,ignore});tbody.append(row);
+  }
+  table.append(tbody);scroll.append(table);article.append(scroll);
+  const toolbar=document.createElement("div");toolbar.className="toolbar";
+  function button(label,action) {const b=document.createElement("button");b.type="button";b.className="secondary";b.textContent=label;b.onclick=async()=>{b.disabled=true;try{await action();}catch(e){status(e.message,true);}finally{b.disabled=false;}};toolbar.append(b);}
+  button("Refresh accounts",async()=>{await api("/api/refresh",{profile:c.profile,key:c.key});await listConnections(c.profile);status("Account metadata refreshed. Balances are cached, not a live bank refresh.");});
+  button("Reconnect / update",async()=>{clearSession();dispose();$("profile").value=c.profile;$("bank").value=c.key;$("update").checked=true;status("Existing bank selected. Prepare a connection to reauthorize it.");$("prepare").focus();});
+  button("Save worker configuration",async()=>{
+    const accounts={};for(const f of fields) accounts[f.id]={ignore:f.ignore.checked,firefly_account_id:f.firefly.value,currency:f.currency.value.trim().toUpperCase(),importer_profile:f.importer.value.trim()};
+    const result=await api("/api/export",{profile:c.profile,key:c.key,accounts});
+    status("Saved "+result.items+" configured bank(s) to:\n"+result.path+"\nMerge its PLAID_ITEMS_JSON into your existing .env. Keep your API keys and Firefly settings. No sync cursor was advanced.");
+  });
+  button("Disconnect from Plaid",async()=>{
+    if(!confirm("Revoke this bank connection in Plaid? Also remove its bank entry from your worker .env before running the worker again."))return;
+    await api("/api/remove",{profile:c.profile,key:c.key});await listConnections(c.profile);status("Disconnected from Plaid. Remove this bank from existing worker configuration and exported files.");
+  });
+  article.append(toolbar);$("connections").append(article);
+}
+$("prepare-form").onsubmit=async e=>{
+  e.preventDefault();if(busy)return;busy=true;$("prepare").disabled=true;clearSession();dispose();
+  pendingExchange=null;$("retry-save").hidden=true;
+  try {
+    const selected=profile();status("Preparing Plaid Link…");
+    const data=await api("/api/session",{profile:selected,key:$("bank").value.trim(),countries:$("countries").value.split(","),days:Number($("days").value),update:$("update").checked});
+    active={...data,profile:selected,key:$("bank").value.trim()};sessionStorage.setItem(sessionKey,JSON.stringify(active));initialize();status("Session prepared. Select Add a bank account to continue.");
+  } catch(error){status(error.message,true);}finally{busy=false;$("prepare").disabled=false;}
+};
+$("open").onclick=()=>{if(handler)handler.open();};
+$("list").onclick=()=>listConnections().catch(e=>status(e.message,true));
+$("export-format").onchange=()=>{$("export-password").disabled=$("export-format").value!=="encrypted";};
+$("export-json").onclick=async()=>{
+  $("export-json").disabled=true;$("export-output").value="";$("copy-export").disabled=true;$("download-export").disabled=true;
+  try {
+    const encrypted=$("export-format").value==="encrypted", password=$("export-password").value;
+    if(encrypted && password.length<12)throw Error("Use an export password of at least 12 characters.");
+    const document=await api("/api/export-json",{profile:profile()});
+    const result=encrypted ? await LinkExport.encrypt(document,password) : document;
+    $("export-output").value=JSON.stringify(result,null,2);$("copy-export").disabled=false;$("download-export").disabled=false;
+    $("export-password").value="";
+    status("Export ready. Paste it into the environment configurator’s Plaid Link export field. "+(encrypted ? "Enter the same password there." : "Plaintext JSON contains access tokens; keep it private."));
+  } catch(error){status(error.message,true);}finally{$("export-json").disabled=false;}
+};
+$("copy-export").onclick=async()=>{try{await navigator.clipboard.writeText($("export-output").value);status("Export copied. Paste it into the environment configurator.");}catch(_){$("export-output").select();status("Select and copy the export JSON manually.");}};
+$("download-export").onclick=()=>{
+  const output=$("export-output").value;if(!output)return;
+  const blob=new Blob([output],{type:"application/json"}),url=URL.createObjectURL(blob),a=document.createElement("a");
+  a.href=url;a.download="plaid-link-export.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+$("clear-export").onclick=()=>{$("export-output").value="";$("export-password").value="";$("copy-export").disabled=true;$("download-export").disabled=true;};
+for(const id of ["profile","bank","countries","days","update"]) $(id).addEventListener("change",()=>{clearSession();dispose();});
+window.addEventListener("DOMContentLoaded",async()=>{
+  if(location.protocol==="file:"){status("Start python tools/plaid_link_server.py, then open http://localhost:8766/plaid-link.html. This page requires the local backend.",true);$("prepare").disabled=true;return;}
+  try {
+    const response=await fetch("/api/config");if(!response.ok)throw Error("Local server unavailable.");const config=await response.json();csrf=config.csrf;
+    $("environment").textContent=config.environment==="sandbox" ? "SANDBOX · Test accounts only" : "PRODUCTION · Real bank accounts; Plaid charges may apply";
+    $("settings").textContent="Customization: "+config.customization+". "+(config.redirect_uri ? "OAuth redirect: "+config.redirect_uri : "No OAuth redirect configured. Use non-OAuth test banks in Sandbox; configure a registered HTTPS return URL before Production OAuth testing.");
+    if(new URLSearchParams(location.search).has("oauth_state_id")) {
+      active=JSON.parse(sessionStorage.getItem(sessionKey) || "null");if(!active)throw Error("OAuth session is missing. Return to the original tab and prepare a new session.");
+      $("profile").value=active.profile;$("bank").value=active.key;status("Resuming bank authorization…");initialize(true);
+    } else {sessionStorage.removeItem(sessionKey);status("Local server ready. Enter a profile ID and bank key to begin.");}
+  } catch(error){status(error.message,true);}
+});
+</script>
+</body>
+</html>

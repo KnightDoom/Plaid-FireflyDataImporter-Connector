@@ -1,4 +1,111 @@
-# Environment configuration generator
+# Local setup tools
+
+## Link a bank and obtain connection information
+
+[`plaid-link.html`](./plaid-link.html) launches Plaid Link using
+[`plaid_link_server.py`](./plaid_link_server.py), a Windows-only localhost
+administration server with no third-party dependencies. Unlike the environment
+generator, this page must be opened through its server, not as a file.
+
+1. In your private repository-root `.env`, set `PLAID_ENV=sandbox`,
+   `PLAID_CLIENT_ID`, and `PLAID_SECRET` using your Sandbox API keys from
+   [Plaid Dashboard](https://dashboard.plaid.com/developers/keys). Process
+   environment variables override `.env`. Do not paste keys into chat.
+   A complete tool-specific template is available in
+   [`plaid-link.env.example`](./plaid-link.env.example); merge it into an existing
+   root `.env`, or copy it there if no `.env` exists.
+2. Select your personal finance / budgeting use case under Dashboard →
+   Customize → Link → Data Transparency Messaging. Optionally set
+   `PLAID_LINK_CUSTOMIZATION_NAME=default` in `.env`. Match the customization's
+   countries and English language to the page's country selection.
+3. From the repository root run `python tools/plaid_link_server.py`, then open
+   **http://localhost:8766/plaid-link.html**. Set `PLAID_LINK_PORT` to change the
+   port. Use the printed localhost URL, not the numeric IP address.
+4. Enter an opaque profile ID and a globally unique bank key. Profiles group
+   connections for a local administrator; this is not a hosted multiuser login
+   system. A bank key must be unique across profiles sharing a worker state DB.
+5. Click **Prepare bank connection**, then **Add a bank account**. In Sandbox,
+   use First Platypus Bank with `user_good` / `pass_good`. Production uses real
+   credentials inside Link or the bank's website, never in this page.
+6. After linking, review account IDs, masks, types, currencies, and cached
+   balances. Enter each account's Firefly account ID and optional importer
+   profile, or mark the account ignored. Use **Refresh accounts** if the first
+   fetch is not ready. **Reconnect / update** reauthorizes the existing Item
+   without creating another subscription.
+7. Click **Save worker configuration**. The server writes
+   `config/plaid-link-<profile>-<environment>.env` with `PLAID_ENV` and
+   `PLAID_ITEMS_JSON` for all mapped banks in that profile. Merge it into your
+   existing `.env`, retaining API keys, Firefly configuration, destinations and
+   importer profiles. Do not replace the whole `.env` with this snippet.
+
+The server keeps access tokens, Item IDs, institution IDs, account metadata,
+profile ownership, and mappings in `config/plaid-link.vault`, encrypted using
+Windows user-scoped DPAPI. Use the same Windows account to reopen it. The browser
+receives no API secret. Access tokens are returned only when you explicitly
+export profile JSON for the configurator. An OAuth session's temporary Link token
+is kept in tab session storage only while authorization is in progress.
+
+The explicit worker export is **plaintext and contains access tokens**, because
+the existing worker reads environment JSON. Both vault and exports are under the
+Git-ignored `config/` directory; do not share them. Encrypt deployment secrets
+using your existing secret-management process. The server does not serve these
+files over HTTP. Export does not advance transaction cursors or change the worker
+database. Run the existing worker to import transactions; initial data may take
+a few minutes to arrive. Balances shown here come from `/accounts/get` and may
+be stale after linking; no paid live balance refresh is performed by this tool.
+
+For OAuth banks, register an exact return URI in Dashboard and set
+`PLAID_REDIRECT_URI` before restarting the server. Sandbox can use
+`http://localhost:8766/plaid-link.html`. Production OAuth requires HTTPS; integrate
+these flows into an authenticated HTTPS application before testing institutions
+that require a redirect. This localhost utility does not provide HTTPS hosting
+or a production deployment. The HTML resumes OAuth with the original Link token. Keep the server and
+original tab running; restart or a missing session requires preparing a new
+session. Dashboard approvals and institution-specific prerequisites still apply.
+
+The tool supports US and Canadian banks only. The MCP confirmed Transactions and
+Balance production access in both countries, but no registered redirect URI.
+Europe/UK require additional regional implementation and approval.
+
+**Disconnect from Plaid** calls `/item/remove` and removes the local connection.
+Also remove its entries from exported files and the worker `.env`. Removing only
+a local file does not revoke a Plaid Item or stop its subscription.
+
+## Copy or download a bank-link JSON export
+
+In the linking page, enter the profile ID, then use **Export profile JSON**:
+
+- **Encrypted JSON (password)** is the default. Use a password of at least
+  12 characters. The browser encrypts with AES-256-GCM using a fresh random salt
+  and IV and PBKDF2-SHA256 (310,000 iterations). Remember the password; this
+  export is portable and does not depend on the Windows vault encryption.
+- **JSON** exports plaintext, including access tokens. Keep it private.
+
+Use **Copy JSON** or **Download JSON**. Both formats contain every saved bank in
+the selected profile/environment and its account metadata, including accounts
+without Firefly mappings. Mappings already saved in the vault are included;
+unsaved edits on the linking page are not. No Plaid API secret is exported.
+JSON export does not require mapping accounts or creating the plaintext worker
+configuration first. The explicit export brings tokens into the local browser
+tab; encryption happens there before the output is displayed or downloaded.
+
+Open `env-config-generator.html` directly. Export encryption/import code is
+embedded in both HTML files; no separate JavaScript file is required. Under
+**Load existing configuration → Import a Plaid Link export**, paste either
+export format, enter its password if encrypted, and click **Import Plaid Link
+JSON**. The generator fills bank keys, tokens, account IDs/names, currencies,
+saved Firefly mappings and ignored accounts. Enter any missing Firefly IDs and
+importer profiles before generating the `.env` block.
+
+Import replaces the bank/account section and Plaid environment, preserves
+existing destinations for matching bank keys, and retains other runtime settings
+and importer profiles. Invalid JSON, a wrong password, or damaged ciphertext
+leaves existing fields intact. Pasted text and password are cleared after a
+successful import. Decrypted tokens remain in the tab's bank fields so it can
+generate the worker configuration. Logs do not include the imported JSON.
+The shared JavaScript performs no network requests or persistent browser storage.
+
+## Environment configuration generator
 
 [`env-config-generator.html`](./env-config-generator.html) is a standalone browser tool for creating and updating the JSON values used by this project’s `.env` file.
 
