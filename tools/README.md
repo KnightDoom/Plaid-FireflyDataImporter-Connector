@@ -11,8 +11,8 @@ generator, this page must be opened through its server, not as a file.
    `PLAID_CLIENT_ID`, and `PLAID_SECRET` using your Sandbox API keys from
    [Plaid Dashboard](https://dashboard.plaid.com/developers/keys). Process
    environment variables override `.env`. Do not paste keys into chat.
-   A complete tool-specific template is available in
-   [`plaid-link.env.example`](./plaid-link.env.example); merge it into an existing
+   The shared root template includes a host-tools section in
+   [`.env.example`](../.env.example); merge it into an existing
    root `.env`, or copy it there if no `.env` exists.
 2. Select your personal finance / budgeting use case under Dashboard →
    Customize → Link → Data Transparency Messaging. Optionally set
@@ -107,7 +107,9 @@ The shared JavaScript performs no network requests or persistent browser storage
 
 ## Environment configuration generator
 
-[`env-config-generator.html`](./env-config-generator.html) is a standalone browser tool for creating and updating the JSON values used by this project’s `.env` file.
+[`env-config-generator.html`](./env-config-generator.html) is a standalone browser tool for creating and updating the single root `.env` used by the service, host tools, and optional legacy sync.
+It also generates the non-secret ConfigMap and two Secret templates for the
+[Flux app-template deployment reference](../docs/kubernetes-reference/README.md).
 
 It does not require Node.js, Python, a webserver, or network access.
 
@@ -119,11 +121,11 @@ Open [`env-config-generator.html`](./env-config-generator.html) directly in a br
 file:///path/to/Plaid-FireflyDataImporter-Connector/tools/env-config-generator.html
 ```
 
-The tool keeps entered values in the current browser tab. It does not send them to Plaid, Firefly III, or any other service.
+The tool keeps entered values in the current browser tab. Generating the file makes no network request; optional account lookups contact the configured Firefly server or the local Plaid lookup proxy.
 
 ## Load existing configuration
 
-Paste your complete `.env` block into **ENV block**, then click **Load JSON**. The tool extracts the runtime settings and JSON mappings used by the connector. Block values take precedence over individual fields.
+Paste your complete `.env` block into **ENV block**, then click **Load .env / JSON**. The tool loads the supported Plaid, dashboard, Authentik, storage, host-tool, and legacy fields. Block values take precedence over individual JSON fields. Review any custom variables not represented in the form before replacing your `.env`.
 
 Under **Load individual JSON values**, the tool also accepts:
 
@@ -131,7 +133,7 @@ Under **Load individual JSON values**, the tool also accepts:
 - A generated environment line, such as `IMPORTER_DESTINATIONS_JSON={...}`.
 - The complete generated `.env` block.
 
-Paste one or more values into the matching fields and click **Load JSON**. The tool populates the bank, account, destination, and profile editors. Existing profile fields that are not represented by the form are preserved when the configuration is regenerated.
+Paste one or more values into the matching fields and click **Load .env / JSON**. The tool populates the bank, account, destination, and profile editors and enables legacy JSON output. Existing profile fields that are not represented by the form are preserved when the configuration is regenerated.
 
 The tool can also export a complete editor snapshot with **Export state JSON**. This snapshot is useful for troubleshooting or later editing, but it may contain access tokens and importer configuration data.
 
@@ -208,10 +210,10 @@ The `importer_config` object should be the complete exported configuration, not 
 
 ## Generate and troubleshoot
 
-1. Fill in the banks, accounts, destinations, and profiles.
-2. Click **Generate JSON**.
-3. Review the copy-ready `.env` block.
-4. Click **Copy .env block** and paste it into `.env`.
+1. Fill in the Plaid, dashboard, Authentik (if used), and storage settings. The issuer is derived from the well-known discovery document; `AUTHENTIK_ISSUER` is an optional extra pin. The client secret can be in `.env` or in `SECRETS_DIR/authentik_client_secret`.
+2. For one-shot sync or migration, check **Include legacy bank/account and importer JSON**, then fill in the banks, accounts, destinations, and profiles. Dashboard profiles and connection tokens are managed in SQLite instead.
+3. Click **Generate .env**, review the output, and copy it to the single root `.env`.
+4. Bootstrap `connector_key` and `admin_password_hash` and place the Plaid API secret in `SECRETS_DIR/plaid_secret` before starting the service. The optional `PLAID_SECRET` variable is for host tools and legacy sync.
 
 If generation fails:
 
@@ -220,23 +222,38 @@ If generation fails:
 - Click **Export state JSON** to save all current fields, including incomplete values.
 - Share the logs and state only through a secure channel. Redact access tokens before sharing.
 
-The tool generates these environment variables:
+The service output contains these groups:
 
 ```text
-PLAID_ENV=...
-PLAID_CLIENT_ID=...
-PLAID_SECRET=...
-PLAID_ITEMS_JSON=...
-FIREFLY_URL=...
-FIREFLY_TOKEN=...
-MODE=...
-DRY_RUN=...
-LOG_LEVEL=...
-RECORD_ACCOUNT_BALANCES=...
-IMPORTER_DESTINATIONS_JSON=...
-IMPORTER_PROFILES_JSON=...
-# IMPORT_START_DATE=... (when set)
+PLAID_ENV, PLAID_CLIENT_ID, PLAID_SECRET, PLAID_WEBHOOK_URL,
+PLAID_LINK_CUSTOMIZATION_NAME, PLAID_REDIRECT_URI
+ADMIN_ORIGIN, ADMIN_BIND_ADDRESS, ADMIN_PORT, WEBHOOK_PORT,
+ADMIN_ALLOW_HTTP, ADMIN_AUTH_MODE
+AUTHENTIK_DISCOVERY_URL, AUTHENTIK_CLIENT_ID, AUTHENTIK_CLIENT_SECRET,
+AUTHENTIK_ADMIN_GROUPS, AUTHENTIK_ADMIN_SUBJECTS, AUTHENTIK_GROUPS_CLAIM
+SECRETS_DIR, CONFIG_VOLUME_NAME, EXPORT_VOLUME_NAME,
+STATE_DB, EXPORT_ROOT, TMPDIR, SERVICE_BIND,
+PLAID_LINK_PORT, PLAID_PROXY_PORT
 ```
+
+Optional fields `AUTHENTIK_ISSUER`, `CONFIG_STORAGE`, and `EXPORT_STORAGE` are emitted when set. Legacy mode adds `PLAID_ITEMS_JSON`, `FIREFLY_URL`, `FIREFLY_TOKEN`, `MODE`, `DRY_RUN`, `LOG_LEVEL`, `RECORD_ACCOUNT_BALANCES`, `IMPORTER_DESTINATIONS_JSON`, and `IMPORTER_PROFILES_JSON`; `IMPORT_START_DATE` is emitted when set.
+
+### Kubernetes output
+
+Click **Generate Kubernetes YAML** to create three separate copy-ready outputs:
+`configmap.yaml`, `secret-runtime.sops.yaml`, and `secret-admin.sops.yaml`.
+The ConfigMap contains non-secret service settings. The runtime Secret contains
+the Fernet key placeholder and the Plaid API secret; the admin Secret contains
+the Authentik client secret and optional local password hash placeholder. If a
+secret field is filled in the form, its plaintext value appears in that Secret
+output. Replace remaining placeholders and encrypt both Secret files with sops
+before committing them. Set `SECRET_DOMAIN` in the Flux `ks.yaml`, and match
+the HelmRelease's internal admin and external webhook hosts to the generated
+URLs. The example uses the ingress controllers' default wildcard certificate
+and points external-dns at `external.${SECRET_DOMAIN}` through cloudflared.
+Set the image and PVCs in the HelmRelease itself. The generator does not export bank
+access tokens into Kubernetes YAML because the service stores them encrypted in
+SQLite after Link or migration.
 
 When `RECORD_ACCOUNT_BALANCES=true`, the worker records one current Plaid
 balance snapshot per account after each pull in the `balance_snapshots` table
@@ -249,7 +266,7 @@ selected for import.
 
 ## Load Firefly accounts
 
-Enter `FIREFLY_URL` and `FIREFLY_TOKEN` in **Runtime settings**, then click
+Enter `FIREFLY_URL` and `FIREFLY_TOKEN` in **Plaid and legacy sync**, then click
 **Load Firefly accounts**. The tool requests the Firefly asset accounts and
 shows each account's ID, name, and currency in the account selector. Selecting
 an account fills its Firefly account ID and currency code. The Firefly instance
@@ -258,8 +275,7 @@ CORS policy will block the lookup.
 
 ## Load Plaid accounts
 
-Enter `PLAID_ENV`, `PLAID_CLIENT_ID`, and `PLAID_SECRET` in **Runtime
-settings**, then start the local proxy from the repository root:
+Enter `PLAID_ENV`, `PLAID_CLIENT_ID`, and `PLAID_SECRET` in **Plaid and legacy sync**, then start the local proxy from the repository root:
 
 ```powershell
 python tools/account_lookup_proxy.py

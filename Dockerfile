@@ -18,9 +18,10 @@ RUN pip install --no-cache-dir --requirement requirements.txt \
     && mkdir --parents /config /exports /tmp \
     && chown --recursive 10001:10001 /config /exports /tmp
 
-COPY src/plaid_firefly.py /app/plaid_firefly.py
+COPY src/ /app/
 
-# This is a scheduled one-shot worker; liveness is provided by the scheduler.
+# Direct image runs retain the legacy one-shot entrypoint. Compose selects the
+# admin and webhook endpoints, plus the background worker/console sidecar.
 HEALTHCHECK NONE
 
 USER 10001:10001

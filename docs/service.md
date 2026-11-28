@@ -1,0 +1,422 @@
+# Administrator service
+
+One image runs three long-lived roles: `admin` and `webhook` are network
+endpoints, while `worker` is a background sidecar with no published port.
+`docker compose up -d --build` starts those three containers. The single root
+`compose.yaml` has no one-shot maintenance services. `.env.example` documents
+shared and legacy settings; the legacy section is for migration or one-shot
+sync, not ongoing dashboard configuration.
+
+Run the maintenance menu in a temporary container using the worker's storage
+and secrets. This does not publish another port:
+
+```sh
+docker compose run --rm --no-deps worker console
+```
+
+The menu provides legacy migration, SQLite backup, encrypted configuration and
+full recovery exports, configuration import, offline restore, and legacy
+one-shot sync. CLI roles remain available for scripts as
+`docker compose run --rm --no-deps worker <role> [options]`.
+
+The admin interface is private. Only `POST /webhooks/plaid` on the separate
+receiver is meant for public HTTPS exposure. Banks do not call the receiver:
+Plaid signs its notifications, while bank authentication takes place in Link
+and the account holder's browser. No public admin or bank-callback URL is needed
+for the initial desktop popup flow.
+
+## Build and bootstrap
+
+1. Copy `.env.example` to root `.env`, or merge it into an existing file.
+   Set `PLAID_ENV`, `PLAID_CLIENT_ID`, `ADMIN_ORIGIN` and `PLAID_WEBHOOK_URL`.
+   Keep actual API secrets out of source control and command arguments.
+2. Build the image: `docker build -t plaid-firefly-sync:local .`.
+3. Create the encryption key and password hash. With Python 3.12 and the project's
+   requirements installed, run:
+
+   ```sh
+   python src/connector_service.py init --directory config/secrets
+   ```
+
+   This prompts for an admin password without displaying it and refuses to
+   overwrite existing files. It writes `connector_key` and `admin_password_hash`.
+   These bootstrap secrets do not require a running server or database.
+
+   Alternatively, on Linux use the image with a private host directory:
+
+   ```sh
+   mkdir -p config/secrets
+   chmod 700 config/secrets
+   docker run --rm -it --user "$(id -u):$(id -g)" \
+     -v "$PWD/config/secrets:/secrets" --entrypoint python \
+     plaid-firefly-sync:local /app/connector_service.py init --directory /secrets
+   ```
+
+4. Privately save the environment's Plaid secret in `config/secrets/plaid_secret`.
+   Use an editor, not a shell argument that will enter command history. API keys
+   are available in your Plaid Dashboard. Never paste keys into chat or logs.
+5. On Linux, keep the host secret directory private and grant the container UID
+   10001 read/traverse access. Admin mounts the folder read-only, so it needs
+   directory access as well as file access. Other roles mount only the key and
+   Plaid secret files. For example, on a standard rootful Linux host with ACLs:
+
+   ```sh
+   chmod 700 config/secrets
+   setfacl -m u:10001:rx config/secrets
+   setfacl -m u:10001:r config/secrets/*
+   ```
+
+   Apply the file ACL again when adding the optional Authentik secret. Use the
+   correct mapped host UID for rootless/user-namespaced Docker. Verify secret
+   permissions on your platform; Docker file mounts retain host permissions.
+6. Configure public and private HTTPS reverse proxies using
+   [nginx-service.conf.example](nginx-service.conf.example) as a starting point.
+   Use your own hostnames, private bind address and certificates. Only the public
+   webhook hostname should be internet-routable; never forward the dashboard
+   port publicly. The sample uses a host-level proxy; adapt upstreams if your
+   proxy itself runs in a container.
+7. Start the services:
+
+   ```sh
+   docker compose up -d --build admin webhook worker
+   ```
+
+8. Open `ADMIN_ORIGIN` through your LAN/VPN, sign in with the bootstrap password,
+   and create a profile. The origin must exactly match the browser's scheme,
+   hostname and port; it is also used for CSRF/Host validation. No forwarded
+   client-address headers are trusted. Requests behind the private proxy share
+   a conservative login rate limit.
+
+For local testing only, `ADMIN_ORIGIN=http://localhost:8080` plus
+`ADMIN_ALLOW_HTTP=true` allows loopback HTTP. Secure cookies are the default for
+HTTPS. Do not use the HTTP exception for normal financial administration.
+
+Compose publishes both services on host loopback by default. The admin origin
+does not expose its port by itself. Only an explicitly configured reverse proxy
+publishes the webhook on public port 443. The receiver has no static files,
+health route, admin APIs, login or debug/docs routes.
+
+## Storage and upgrading an existing installation
+
+- SQLite lives at `/config/state.sqlite`; it includes the original ledger,
+  cursors and balance snapshots plus new service tables. SQLite uses WAL on a
+  local volume; do not share it across machines or network filesystems.
+- Exports live at `/exports/<bank-key>/` by default, with a configurable bank
+  subdirectory beneath `EXPORT_ROOT`. Paths cannot escape that root. Mount the
+  export volume into Data Importer as before.
+- The master encryption key is a Docker secret outside the database volume.
+  Profile tokens, Item access tokens, account metadata and staged transaction
+  data are encrypted. Normal admin responses never contain access tokens.
+  This is field encryption, not whole-database encryption: ledger, audit and
+  balance-history tables still contain financial identifiers/data. Protect the
+  volume and backups accordingly.
+- `SECRETS_DIR` (default `./config/secrets`) selects the host secret folder;
+  it is distinct from the named `/config` database volume. Admin mounts it at
+  `/run/connector-admin-secrets` read-only; the other roles receive only
+  `/run/secrets/connector_key` and `/run/secrets/plaid_secret`.
+- Optional `CONFIG_STORAGE=./config/data` and `EXPORT_STORAGE=./exports` select
+  host bind folders without editing YAML. Otherwise the named volumes selected
+  by `CONFIG_VOLUME_NAME` and `EXPORT_VOLUME_NAME` are used. Internal mount paths
+  remain `/config` and `/exports`; keep STATE_DB/EXPORT_ROOT within those mounts.
+
+For an upgrade, stop the old scheduled worker before migration and leave it
+disabled afterwards. Do not run legacy sync and service workers simultaneously
+against the same database. Back up existing SQLite and export files first.
+Set `CONFIG_VOLUME_NAME` and `EXPORT_VOLUME_NAME` to the **actual existing volume
+names**, using `docker volume ls`; legacy Compose usually prefixes names with
+its project name. Different defaults will create new volumes and appear empty.
+
+If your old `.env` still contains worker configuration, the one-time command is:
+
+```sh
+docker compose run --rm --no-deps worker migrate-env --profile default
+```
+
+It imports `PLAID_ITEMS_JSON`, Firefly destination settings and
+`IMPORTER_PROFILES_JSON` from the existing environment. Keep bank keys unchanged:
+they are the identifiers used by the old ledger/cursors. Existing custom export
+directories from `IMPORTER_DESTINATIONS_JSON` are retained only when beneath
+`EXPORT_ROOT`; adjust mounts/root deliberately before migration otherwise.
+Never discard a cursor just to make a migration succeed.
+
+Alternatively use the private dashboard's Import view with a plain or encrypted
+Link export. For a legacy JSON payload, supply an object containing
+`PLAID_ENV` and `PLAID_ITEMS_JSON` (JSON object or string), optionally
+`IMPORTER_DESTINATIONS_JSON`. CLI migration also migrates Firefly/profile config;
+dashboard imports let you configure the destination separately. Duplicate bank
+keys cause an atomic rejection, never overwrite another profile. Missing Item
+IDs in legacy configuration are resolved by the worker through `/item/get`.
+
+The database becomes authoritative after migration. Editing legacy
+`PLAID_ITEMS_JSON` no longer changes the service's connections. The Windows
+DPAPI local-tool vault cannot be mounted directly into Linux; use its portable
+JSON export to migrate connections.
+
+## Link and account configuration
+
+Configure a personal finance/budgeting use case under Plaid Dashboard's Link
+customization/Data Transparency Messaging settings. Match English and the selected
+US/Canada countries to the customization. Verify actual Production/institution
+approvals separately; Sandbox success does not grant Production access.
+
+Select a profile and unique bank key, prepare Link, then open it. Production
+Items may incur subscription charges. The account holder grants bank consent.
+Desktop popup OAuth works without an app redirect URI; if a return URI is used,
+it must be exactly registered and HTTPS in Production, reachable by the browser
+on your LAN/VPN. The webhook route is never that OAuth return page.
+
+After exchange, the worker fetches metadata and stages initial updates. Unmapped
+accounts show `awaiting_mapping`; map each desired account or ignore it. Each
+mapping needs a Firefly account ID, currency, and (in importer mode) a named
+importer profile. Save a profile's complete `IMPORTER_PROFILES_JSON` using the
+existing environment generator and exported Data Importer configuration.
+
+New profiles default to dry run. Dry run does not stage/advance a new cursor,
+write CSVs or deliver transactions. Switch to Live only after inspecting your
+configuration. Saving mappings queues work; use Activity and Refresh for status.
+Disabled connections pause work but remain connected/billable. Disconnect calls
+Plaid `/item/remove` and keeps redacted history; existing downstream transactions
+and export files are retained. Disconnect is refused while a job is running.
+
+Link sessions can be closed, reopened from the original browser tab, or retried
+after an uncertain save. Renew through update mode; do not add the same bank
+again to repair login errors. The separate-login checkbox deliberately permits
+a second Item at the same institution when genuinely required.
+
+## Webhooks and worker recovery
+
+The receiver requires Plaid ES256 signature verification, a current signing key,
+an issuance time within five minutes (30-second future clock tolerance), and the
+signed hash of the exact raw request body. Invalid/unsigned events cannot queue
+work. Configure NTP/time synchronization on the host. It checks a fixed Plaid
+key API, not arbitrary URLs from JWT headers. Key requests have a short timeout.
+
+Accepted events are persisted before 2xx and coalesce into per-Item jobs. Replays
+of the same signed notification are deduplicated; new signed updates with an
+identical body still work. Unknown Items are recorded without creating profiles.
+Transient persistence/key retrieval failures return 503 for Plaid retries.
+Proxy/app request limits bound abuse; signatures, not IP addresses, establish
+authenticity.
+
+New Items receive `PLAID_WEBHOOK_URL` when Link tokens are created. For migrated
+Items use **Set webhook URL** after Item IDs resolve. Verify actual Sandbox
+delivery. The Dashboard webhook subscriptions list does not describe all
+Item-level webhook URLs.
+
+The worker serializes each Item with a renewable lease, pages the entire sync
+stream, atomically stages encrypted changes and terminal cursor, and delivers
+from that durable staging data. A failure leaves pending data for retry. CSV
+ledger marks commit together after deterministic CSV/JSON publication. Direct
+delivery uses Firefly external-ID searches to recover uncertain write outcomes.
+Jobs retry transient failures up to eight attempts with capped backoff/jitter.
+Configuration/reauthorization failures require an admin action rather than a
+busy retry loop. Queue a new sync after fixing one.
+
+Normal updates come from webhooks. After receiver downtime use **Queue recovery
+sync for all enabled banks** once; there is no silent scheduled live polling.
+Pending jobs survive restarts. Operate one worker by default. SQLite is suitable
+for this single-host deployment, not a multi-host horizontally scaled service.
+
+## History, balances and CSV semantics
+
+Activity shows the latest 200 rows per category: Link sessions, Item runs,
+per-account delivery outcomes, jobs, verified receipts, reconciliation and admin
+audit. Times are stored in UTC and displayed using browser local time.
+
+- Direct mode records confirmed API imports separately from successful pulls.
+- Importer mode writes matching CSV + JSON sidecar pairs and reports
+  `exported_awaiting_importer`; no downstream acknowledgement is fabricated.
+- Modified/removed previously delivered records are flagged for manual review.
+  Acknowledge only after reviewing/correcting Firefly; this does not alter money
+  records automatically.
+- Routine balances come from cached `/accounts/get`. Successful live runs record
+  cached snapshots and balance-history files. They are not bank-guaranteed
+  real-time balances. **Live balance** is an explicit, separately billed action
+  that can take 30+ seconds; it is not performed on a schedule.
+
+Files and historical transactions contain financial data even if tokens are
+encrypted. Restrict storage access. Retention pruning deletes old completed
+history and delivered staging batches, preserving active state, pending data
+and deduplication ledger. Manage CSV retention separately after Data Importer
+has consumed files. Avoid editing generated batch files during delivery.
+
+## Export, backup, restore and password changes
+
+The dashboard can explicitly export bank tokens as plaintext or portable
+password-encrypted JSON. Encrypted JSON uses AES-256-GCM/PBKDF2 and is compatible
+with both local HTML tools. Normal operations need no browser token exposure.
+Export files/passwords must be protected; export excludes the Plaid API secret.
+
+The **Database & complete recovery** section adds separate, password-encrypted
+recovery bundles. These intentionally include Plaid API credentials, all saved
+profiles (including Firefly tokens/importer settings), and bank connections.
+The full database option additionally wraps a SQLite snapshot and its encryption
+key inside the encrypted payload. These bundles are not the bank-only Link JSON
+format used by the standalone tools. Configuration bundles import through the
+dashboard or CLI; full database bundles restore offline only. CSV files, the
+Authentik client secret, admin password hash, and deployment `.env` are not
+included and need their own backup procedures.
+
+Configuration recovery imports are additive and atomic: duplicate IDs reject
+the import, imported connections start disabled, and no existing profile is
+silently overwritten. Imported Plaid credentials are stored encrypted per
+environment and take precedence over environment/Docker-secret credentials on
+subsequent calls by every role. Replacing a different Plaid client ID while
+existing connections use the current client is rejected. Review settings and
+enable imported connections deliberately.
+
+To make a consistent SQLite backup, choose a new protected target path:
+
+```sh
+docker compose run --rm --no-deps worker backup --output /config/backups/state-YYYYMMDD.sqlite
+```
+
+The dashboard also offers **Download SQLite snapshot**. These snapshots use the
+SQLite backup API, including committed WAL state, and remove login/OIDC sessions.
+Copy the file to protected backup storage and protect its encryption key
+separately. Do not copy a running `.sqlite` file alone and assume WAL is included.
+
+For portable configuration or a complete database/key/secret bundle:
+
+```sh
+docker compose run --rm --no-deps worker export-recovery --kind config --output /config/backups/config-recovery.json
+docker compose run --rm --no-deps worker export-recovery --kind database --output /config/backups/full-recovery.json
+docker compose run --rm --no-deps worker import-recovery --input /config/backups/config-recovery.json
+```
+
+The commands prompt privately for the password; do not pass passwords in shell
+arguments. Existing output files are never overwritten. The dashboard can create
+the same encrypted bundles. Raw snapshots are limited to supported connector
+schemas; they are not arbitrary SQLite imports.
+
+To replace the entire database, stop all roles and old scheduled workers first:
+
+```sh
+docker compose stop admin webhook worker
+docker compose run --rm --no-deps worker restore --input /config/backups/full-recovery.json --confirm-restore
+docker compose up -d admin webhook worker
+```
+
+For a raw snapshot from this installation, use the same restore command with the
+`.sqlite` input. To migrate a raw snapshot from another encryption key, supply
+`--source-key-file /protected/path/to/old-key` within the restore container. A
+full encrypted recovery bundle contains its old key securely and does not need
+that extra file. The destination still needs its own configured CONNECTOR_KEY.
+
+Restore acquires an exclusive lifecycle lock (normal service/legacy commands hold
+shared locks), rejects active processes, verifies integrity/schema/references
+and encrypted fields, then re-encrypts records under the destination key. It
+retains a consistent `state.sqlite.pre-restore-*.sqlite` safety snapshot, clears
+old login/OIDC sessions, and queues interrupted jobs for recovery. Data/key
+validation completes before live state is replaced; invalid files/passwords
+leave the original database intact. Verify UID 10001 volume permissions and queue
+a recovery sync after restart. Raw snapshots retain encrypted fields and require
+the correct source key; the system never silently creates a replacement key.
+
+The running dashboard deliberately has no SQLite replacement/upload endpoint.
+This avoids invalidating open worker connections during an import. Its restore
+panel gives the offline command. Config-only recovery import remains available
+online. The current recovery bundle size cap is 256 MiB of SQLite; for larger
+databases, plan a separately tested operational migration. The container's
+temporary storage limit can require using the CLI/raw backup path sooner.
+
+For an admin password change, generate a new Werkzeug password hash via a private
+interactive script/editor, replace only `admin_password_hash` and restart admin.
+Never rotate `connector_key` by replacing the file: existing encrypted data
+requires deliberate decrypt/re-encrypt migration. Before password recovery,
+stop admin and clear the `auth_sessions` table to revoke old active sessions.
+
+## Authentik SSO
+
+This is native OpenID Connect login, not trusted-header/forward-auth login.
+Untrusted identity headers never grant access. Profiles remain organizational
+records managed by any explicitly authorized administrator; SSO users do not
+become individual bank profiles automatically.
+
+1. In Authentik, create an **OAuth2/OpenID Connect confidential provider** and
+   application, for example slug `firefly-connector`. Select an RSA signing key
+   (RS256), and configure the exact strict redirect URI
+   `https://connector.internal.example.com/auth/oidc/callback` using your actual
+   `ADMIN_ORIGIN`. This is a private, browser-facing admin route, separate from
+   the public Plaid webhook and any Plaid bank OAuth return URL.
+2. Set `AUTHENTIK_DISCOVERY_URL` to the application's well-known URL, for example
+   `https://auth.example.com/application/o/firefly-connector/.well-known/openid-configuration`.
+   The connector reads the exact issuer from that document, including its
+   trailing slash and global/per-application issuer mode. You do not need a
+   separate `AUTHENTIK_ISSUER`. An optional issuer value can still pin the
+   discovered value; mismatches are rejected. Discovery, issuer and endpoints
+   must use the same trusted HTTPS Authentik host. The admin container
+   must reach discovery, token and JWKS endpoints over trusted HTTPS; the browser
+   must reach Authentik and the private callback, using VPN if necessary.
+3. Configure `AUTHENTIK_CLIENT_ID` and `AUTHENTIK_CLIENT_SECRET` in your private
+   `.env`. Single-quote the secret if it contains dollar signs, spaces or `#`.
+   Compose passes this raw secret only to admin, explicitly clearing it in the
+   worker and public receiver. A nonempty environment
+   secret takes precedence over a secret file. Alternatively leave it empty and
+   save the value in `SECRETS_DIR/authentik_client_secret` (default
+   `config/secrets/authentik_client_secret`); admin can read it through its
+   read-only directory mount. No extra YAML or secret file is needed for the
+   environment-variable option.
+4. Create/bind a `firefly-admin` group or use a stable subject allowlist. Ensure
+   the provider includes the configured `groups` claim in the **ID token** via
+   its scope/property mappings; userinfo-only groups are not sufficient. Also
+   restrict application access in Authentik with its application policies.
+5. Set these deployment values:
+
+   ```text
+   ADMIN_AUTH_MODE=authentik
+   AUTHENTIK_DISCOVERY_URL=https://auth.example.com/application/o/firefly-connector/.well-known/openid-configuration
+   AUTHENTIK_CLIENT_ID=replace-me
+   AUTHENTIK_CLIENT_SECRET='replace-me'
+   AUTHENTIK_ADMIN_GROUPS=firefly-admin
+   AUTHENTIK_GROUPS_CLAIM=groups
+   # Optional comma-separated exact subject IDs, not email addresses:
+   AUTHENTIK_ADMIN_SUBJECTS=
+   ```
+
+6. Save `.env` and recreate admin with the same Compose file:
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+   `ADMIN_AUTH_MODE=local` preserves password login; `both` explicitly enables
+   local fallback plus SSO. `authentik` disables password login and rejects old
+   local sessions. SSO-only mode does not require or read a local password hash;
+   `local` and `both` require `SECRETS_DIR/admin_password_hash`. Add the optional
+   Authentik secret file only if you are not setting its value in `.env`, with
+   the container read permissions above.
+
+The connector uses authorization code flow, S256 PKCE, single-use server-side
+state bound to a secure browser cookie, and nonce checks. ID tokens must match
+the configured issuer/client, valid RSA signature, expiry, authorized party and
+admin group/subject policy. A valid Authentik identity without the configured
+admin authorization is rejected. ID/access/refresh tokens are not retained in
+cookies or DB. App sessions expire at the earlier of ID-token expiry or one hour,
+so policy changes are rechecked on the next login.
+
+Sign out revokes the connector session; it does not globally sign out of
+Authentik or other applications. The public webhook app has no SSO routes and
+continues to accept only verified Plaid messages. Keep callback query strings
+and tokens out of proxy access logs (the private nginx sample disables them).
+Real-provider testing remains necessary after configuring your Authentik issuer.
+
+References: [Authentik OAuth/OIDC provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/),
+[PyJWT validation](https://pyjwt.readthedocs.io/en/latest/api.html).
+
+## Validation
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+node tests/test_link_export.js
+```
+
+Optional actual-browser smoke test: install Playwright in a development runtime
+and use installed Edge, then run `python tests/browser_service.py`. It uses
+synthetic Plaid Link responses and real loopback services. No test requires
+real bank credentials. Live Sandbox Link, Production approvals, public HTTPS
+routing and webhook delivery must still be tested in your deployment.
+`python tests/browser_sso.py` additionally exercises a real local HTTPS browser
+redirect/callback with a signed synthetic OIDC provider. It does not establish
+connectivity or policies for your actual Authentik installation.

@@ -53,7 +53,7 @@ async function main() {
 
   // Exercise the configurator's actual import handler, with DOM boundary stubs.
   const elements={};let listener;
-  for(const id of ["import-link-export","link-export-input","link-export-password","load-status"]) elements[id]={value:"",textContent:"",addEventListener:(_event,fn)=>{listener=fn;}};
+  for(const id of ["import-link-export","link-export-input","link-export-password","load-status","include-legacy"]) elements[id]={value:"",textContent:"",addEventListener:(_event,fn)=>{listener=fn;}};
   let cleared=0,banks=[],runtime;
   Object.assign(context,{document:{getElementById:id=>elements[id]},bankList:{querySelectorAll:()=>[],replaceChildren:()=>{cleared++;banks=[];}},
     addBank:bank=>banks.push(bank),loadRuntimeSettings:settings=>{runtime=settings;},showToast:()=>{},addLog:()=>{},text:()=>""});
@@ -64,6 +64,7 @@ async function main() {
   elements["link-export-input"].value=JSON.stringify(encrypted);elements["link-export-password"].value=password;
   await listener();assert.strictEqual(cleared,1);assert.strictEqual(banks[0].accounts.length,2);
   assert.strictEqual(banks[0].plaidAccounts[1].name,"Savings");assert.strictEqual(runtime.PLAID_ENV,"sandbox");
+  assert.strictEqual(elements["include-legacy"].checked,true);
   assert.strictEqual(elements["link-export-password"].value,"");assert.strictEqual(elements["link-export-input"].value,"");
   elements["link-export-input"].value=JSON.stringify(encrypted);elements["link-export-password"].value="wrong";
   await listener();assert.strictEqual(cleared,1);assert(/Cannot decrypt/.test(elements["load-status"].textContent));

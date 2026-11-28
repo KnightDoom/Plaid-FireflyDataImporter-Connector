@@ -4,11 +4,24 @@ metadata:
   name: plaid-firefly-sync
   namespace: default
 data:
-  MODE: direct # or importer
-  PLAID_ENV: production # use sandbox for tests
-  FIREFLY_URL: http://firefly-iii.default.svc.cluster.local:8080 # CHANGE: in-cluster Service name/namespace
-  IMPORTER_URL: http://firefly-data-importer.default.svc.cluster.local:8080 # CHANGE if using importer mode
+  # Shared, non-secret service settings. Profile/Item mappings live in SQLite.
+  PLAID_ENV: sandbox
+  PLAID_CLIENT_ID: REPLACE_WITH_PLAID_CLIENT_ID
+  PLAID_WEBHOOK_URL: https://plaid-firefly-hooks.${SECRET_DOMAIN}/webhooks/plaid
+  PLAID_LINK_CUSTOMIZATION_NAME: default
+  # Set only if the exact private HTTPS OAuth return URL is registered with Plaid.
+  # PLAID_REDIRECT_URI: https://plaid-firefly.${SECRET_DOMAIN}/
+  ADMIN_ORIGIN: https://plaid-firefly.${SECRET_DOMAIN}
+  ADMIN_AUTH_MODE: authentik
+  AUTHENTIK_DISCOVERY_URL: https://auth.example.com/application/o/firefly-connector/.well-known/openid-configuration
+  AUTHENTIK_CLIENT_ID: REPLACE_WITH_AUTHENTIK_CLIENT_ID
+  AUTHENTIK_ADMIN_GROUPS: firefly-admin
+  AUTHENTIK_ADMIN_SUBJECTS: ""
+  AUTHENTIK_GROUPS_CLAIM: groups
+  # The exact issuer is read from discovery; AUTHENTIK_ISSUER is optional.
   STATE_DB: /config/state.sqlite
-  DRY_RUN: "true" # FIRST ROLLOUT: review logs; then set to "false"
-  LOG_LEVEL: INFO
-  # IMPORT_START_DATE: "2026-11-01" # optional initial-backfill cutoff (YYYY-MM-DD)
+  EXPORT_ROOT: /exports
+  CONNECTOR_KEY_FILE: /run/secrets/connector_key
+  PLAID_SECRET_FILE: /run/secrets/plaid_secret
+  SERVICE_BIND: 0.0.0.0
+  TMPDIR: /tmp

@@ -1,26 +1,92 @@
+name: plaid-firefly
+
+# Shared image, encrypted state, CSV output, and container restrictions.
+# Only admin and webhook publish ports; worker runs as a background sidecar.
+x-service: &service
+  build: .
+  image: plaid-firefly-sync:local
+  env_file: ${CONNECTOR_ENV_FILE:-.env}
+  environment: &environment
+    STATE_DB: ${STATE_DB:-/config/state.sqlite}
+    EXPORT_ROOT: ${EXPORT_ROOT:-/exports}
+    TMPDIR: /tmp
+    CONNECTOR_KEY_FILE: /run/secrets/connector_key
+    PLAID_SECRET_FILE: /run/secrets/plaid_secret
+    # Never pass a raw SSO client secret to workers or the public receiver.
+    AUTHENTIK_CLIENT_SECRET: ""
+  volumes:
+    - ${CONFIG_STORAGE:-plaid-firefly-config}:/config
+    - ${EXPORT_STORAGE:-plaid-firefly-exports}:/exports
+  secrets:
+    - connector_key
+    - plaid_secret
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  user: "10001:10001"
+  restart: unless-stopped
+
 services:
-  plaid-firefly-sync:
-    build:
-      context: .
-    image: plaid-firefly-sync:local
-    env_file:
-      - .env
+  # Private administrator dashboard: signs in locally or through Authentik,
+  # manages profiles and Plaid Link connections, starts syncs, and shows history.
+  # Bind to loopback or a private LAN/VPN address; never expose this port publicly.
+  admin:
+    <<: *service
+    entrypoint: ["python", "/app/connector_service.py", "admin"]
     environment:
-      STATE_DB: /config/state.sqlite
-      TMPDIR: /tmp
+      <<: *environment
+      ADMIN_PASSWORD_HASH_FILE: /run/connector-admin-secrets/admin_password_hash
+      AUTHENTIK_CLIENT_SECRET_FILE: /run/connector-admin-secrets/authentik_client_secret
+      AUTHENTIK_CLIENT_SECRET: ${AUTHENTIK_CLIENT_SECRET:-}
     volumes:
-      - plaid-firefly-config:/config
-      - plaid-firefly-exports:/exports
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    user: "10001:10001"
-    restart: "no"
+      - ${CONFIG_STORAGE:-plaid-firefly-config}:/config
+      - ${EXPORT_STORAGE:-plaid-firefly-exports}:/exports
+      # The Authentik file is optional when the .env secret is supplied. Other roles never
+      # mount this directory and cannot read admin/Authentik secret files.
+      - ${SECRETS_DIR:-./config/secrets}:/run/connector-admin-secrets:ro
+    ports:
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${ADMIN_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request,urllib.parse; r=urllib.request.Request('http://localhost:8080/health',headers={'Host':urllib.parse.urlsplit(os.environ.get('ADMIN_ORIGIN','https://localhost:8080')).netloc}); urllib.request.urlopen(r,timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Plaid notification receiver: verifies signed requests and queues sync jobs.
+  # Expose only POST /webhooks/plaid through a public HTTPS reverse proxy. The
+  # receiver has no dashboard routes and does not fetch bank data itself.
+  webhook:
+    <<: *service
+    entrypoint: ["python", "/app/connector_service.py", "webhook"]
+    ports:
+      - "127.0.0.1:${WEBHOOK_PORT:-8081}:8081"
+
+  # Background sidecar: processes initial, manual, and webhook jobs, fetches
+  # transactions/balances, and writes Firefly or CSV/JSON outputs. No port.
+  # Open its one-shot maintenance menu with:
+  # docker compose run --rm --no-deps worker console
+  # Stop all running roles before using that menu's restore or legacy sync.
+  worker:
+    <<: *service
+    entrypoint: ["python", "/app/connector_service.py"]
+    command: ["worker"]
+
+secrets:
+  # Host files mounted only in the service roles that need them. The admin role
+  # also mounts SECRETS_DIR for its password hash and optional Authentik secret.
+  connector_key:
+    file: ${SECRETS_DIR:-./config/secrets}/connector_key
+  plaid_secret:
+    file: ${SECRETS_DIR:-./config/secrets}/plaid_secret
 
 volumes:
+  # Persistent /config holds SQLite state and backups; /exports holds CSV/JSON
+  # importer files. CONFIG_STORAGE and EXPORT_STORAGE can select host folders.
   plaid-firefly-config:
+    name: ${CONFIG_VOLUME_NAME:-plaid-firefly-config}
   plaid-firefly-exports:
+    name: ${EXPORT_VOLUME_NAME:-plaid-firefly-exports}

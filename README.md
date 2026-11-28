@@ -8,14 +8,19 @@ two destinations:
 - `importer`: render bank/account-specific CSV profiles and write them to
   bank-specific directories for Firefly III Data Importer to consume.
 
-The planned next version adds a private administrator dashboard and a separate
-public, signature-verified Plaid webhook receiver. See the
-[implementation plan](PLAID_PLAN.md). The current Docker image is still the
-one-shot worker described below; the planned services are not implemented yet.
+The image also supports a private administrator dashboard, a separate public
+signature-verified Plaid webhook receiver, and a durable background worker.
+Use [the service setup guide](docs/service.md) and `compose.yaml` for
+that deployment. The legacy one-shot workflow below remains supported; do not
+run it concurrently with service workers against the same database.
+The dashboard includes SQLite/recovery exports and encrypted profile/Plaid-secret
+transfer. Offline restore protects active workers. Optional Authentik OIDC SSO
+is selected with `ADMIN_AUTH_MODE` in the same `.env`; no override file is needed.
 
-Kubernetes and Flux manifests are intentionally not part of the runnable
-repository yet. The future deployment reference is preserved under
-[`docs/kubernetes-reference/`](docs/kubernetes-reference/).
+The [Flux app-template reference](docs/kubernetes-reference/README.md) shows a
+Kubernetes deployment with the same private admin, public webhook and worker
+roles. Copy and tailor it in your private cluster repository; the root Compose
+deployment remains the local deployment example.
 
 ## Safety model
 
@@ -47,33 +52,42 @@ python -m unittest discover --start-directory tests --verbose
 
 ## Build and run with Docker Compose
 
-Copy the example configuration, fill in the real values, and keep `DRY_RUN`
-enabled for the first run:
+There is one root `.env.example` and one `compose.yaml`. Copy the example, fill
+in deployment settings, and bootstrap secret files as described in the
+[service setup guide](docs/service.md). Then start the default services:
 
 ```sh
 cp .env.example .env
 docker compose build
-docker compose run --rm plaid-firefly-sync
+docker compose up -d
 ```
 
-The Compose service uses named volumes mounted at `/config` and `/exports`, so
+The services use named volumes mounted at `/config` and `/exports`, so
 normal rootless Docker users do not need to prepare host directories or grant
 root permissions. The volumes contain SQLite sync state and generated CSV
 files. The container is read-only apart from those volumes and the 64 MiB
 `/tmp` tmpfs.
 
-To run it weekly, invoke the one-shot service from the host's scheduler:
+Compose has three running containers: the private admin endpoint, the public
+webhook upstream, and a worker sidecar with no published port. Migration,
+backup, recovery, offline restore and legacy one-shot sync are actions in the
+worker image's terminal menu:
 
-```cron
-0 3 * * 0 cd /path/to/repository && docker compose run --rm plaid-firefly-sync
+```sh
+docker compose run --rm --no-deps worker console
 ```
 
-For host-local bind mounts instead of the named volumes, replace them with
-`./config:/config` and `./exports:/exports`, then ensure both host directories
-are writable by UID `10001`. The `./exports` directory can be mounted into the
+The dashboard also offers online exports and configuration imports. Stop all
+running roles before using the menu's restore or legacy sync actions. The
+legacy action needs the raw `PLAID_SECRET` and `FIREFLY_TOKEN` in `.env`.
+
+For host folders instead of named volumes, set `CONFIG_STORAGE=./config/data`
+and `EXPORT_STORAGE=./exports` in `.env`; ensure both directories are writable
+by UID/GID `10001`. `SECRETS_DIR` selects the private host secret folder. The
+`./exports` directory can be mounted into the
 Firefly III Data Importer container as its import source.
 
-## Configuration
+## Legacy one-shot configuration
 
 The required direct-mode variables are `PLAID_CLIENT_ID`, `PLAID_SECRET`,
 `PLAID_ITEMS_JSON`, `FIREFLY_URL`, and `FIREFLY_TOKEN`. `PLAID_ITEMS_JSON`
@@ -127,11 +141,14 @@ See [`.env.example`](.env.example) for a non-secret template. Do not commit
 `.env`, access tokens, personal access tokens, importer secrets, or raw account
 mappings.
 
-To generate the JSON values interactively without running a webserver, open
+To generate the consolidated `.env` interactively without running a webserver, open
 [`tools/env-config-generator.html`](tools/env-config-generator.html) directly
-in a browser. Fill in the bank/account mappings and importer profiles, click
-**Generate JSON**, then copy the resulting `.env` block into `.env`. The page
-runs locally and does not send the entered values anywhere.
+in a browser. Fill in the service settings and, if needed, enable the optional
+legacy bank/account mappings and importer profiles. Click **Generate .env**
+and copy the result into `.env`. The page runs locally; optional account lookups
+make requests to the configured Firefly URL or local Plaid lookup proxy.
+For the Flux example, the same page can generate its ConfigMap and two sops
+Secret templates; see the [Kubernetes reference](docs/kubernetes-reference/README.md).
 
 ## GHCR publishing
 
@@ -154,9 +171,11 @@ Published images receive both the calendar version and an immutable
 `sha-<commit>` tag. Release builds also update `latest`; pin the SHA tag or
 digest in scheduled deployments when reproducibility matters.
 
-## Scope boundary
+## Deployment scope
 
-This repository does not implement Plaid Link onboarding, token exchange,
-automatic bank mapping, or Kubernetes reconciliation. Those are separate
-future concerns. The current scope is a tested, non-root container that can be
-run as a weekly one-shot job by Docker Compose or a later Kubernetes CronJob.
+The service includes private Plaid Link onboarding, token exchange, account
+mapping, webhook processing, durable background sync and recovery tools. The
+Flux HelmRelease under `docs/kubernetes-reference/` is an example for a private
+cluster repository; it still needs site-specific image, ingress, TLS, storage,
+Authentik and secret configuration before deployment. The original one-shot
+worker remains available for offline legacy use.

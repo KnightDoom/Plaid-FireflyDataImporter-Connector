@@ -19,3 +19,9 @@ spec:
     provider: sops
     secretRef:
       name: sops-age
+  # Substitute the same public domain used by your ingress-nginx, cert-manager
+  # wildcard certificate and external-dns. Replace example.com in your repo,
+  # or use substituteFrom with your cluster's existing variable source.
+  postBuild:
+    substitute:
+      SECRET_DOMAIN: example.com

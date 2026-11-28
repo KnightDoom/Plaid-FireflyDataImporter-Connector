@@ -1,0 +1,362 @@
+"""Service integration tests with synthetic Plaid data and real signatures/SQLite."""
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import jwt
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives.asymmetric import ec
+from werkzeug.security import generate_password_hash
+
+from plaid_firefly import Store, SyncError
+from service_api import create_admin, create_webhook, WebhookVerifier, PlaidClient, PlaidFailure
+from service_migrate import import_document, encrypt_export, decrypt_export
+from service_store import Database
+from service_worker import Worker, CsvDeliveryStore
+
+BASE = "https://localhost"
+PASSWORD = "synthetic admin password only"
+PASSWORD_HASH = generate_password_hash(PASSWORD)
+IMPORTER = {"standard": {"importer_config": {"version": 3, "flow": "file", "content_type": "csv"},
+    "csv": {"columns": [{"header": "Date", "field": "date"}, {"header": "Amount", "field": "amount"}, {"header": "ID", "field": "external_id"}]}}}
+TX = {"transaction_id": "tx-1", "account_id": "checking", "date": "2026-11-01", "amount": 12.50,
+    "name": "Test merchant", "merchant_name": "Test merchant", "pending": False, "iso_currency_code": "CAD"}
+
+
+class FakePlaid:
+    environment = "sandbox"
+
+    def __init__(self):
+        self.calls, self.fetches = [], []
+        self.updates = [([TX], [], [], "cursor-1")]
+        self.private_key = ec.generate_private_key(ec.SECP256R1())
+        self.jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.private_key.public_key()))
+        self.jwk.update(kid="test-key", alg="ES256", expired_at=None)
+
+    def call(self, path, data=None, **kwargs):
+        data = data or {}
+        self.calls.append((path, data))
+        if path == "/link/token/create":
+            return {"link_token": "synthetic-link-token"}
+        if path == "/item/public_token/exchange":
+            return {"access_token": "synthetic-access-token", "item_id": "item-one"}
+        if path == "/item/get":
+            return {"item": {"item_id": "item-one", "institution_id": "bank-one", "error": None}}
+        if path in {"/accounts/get", "/accounts/balance/get"}:
+            return {"accounts": [{"account_id": "checking", "name": "Checking", "mask": "1234", "type": "depository", "subtype": "checking", "balances": {"current": 100, "iso_currency_code": "CAD"}}]}
+        if path == "/webhook_verification_key/get":
+            return {"key": self.jwk}
+        if path in {"/item/remove", "/item/webhook/update"}:
+            return {}
+        raise AssertionError(path)
+
+    def fetch(self, token, cursor):
+        self.fetches.append(cursor)
+        return self.updates.pop(0) if self.updates else ([], [], [], cursor or "cursor-1")
+
+    def signed(self, payload, issued=None, **claims):
+        raw = json.dumps(payload).encode()
+        token = jwt.encode({"iat": time.time() if issued is None else issued,
+            "request_body_sha256": hashlib.sha256(raw).hexdigest(), **claims}, self.private_key,
+            algorithm="ES256", headers={"kid": "test-key"})
+        return raw, token
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.db = Database(self.root / "state.db", Fernet.generate_key().decode())
+        self.plaid = FakePlaid()
+        self.environment = patch.dict(os.environ, {"PLAID_WEBHOOK_URL": "https://hooks.example.com/webhooks/plaid"})
+        self.environment.start()
+        self.app = create_admin(self.db, self.plaid, BASE, PASSWORD_HASH)
+        self.admin = self.app.test_client()
+        self.webhook = create_webhook(self.db, self.plaid).test_client()
+        response = self.admin.post("/api/login", json={"password": PASSWORD}, headers={"Origin": BASE}, base_url=BASE)
+        self.assertEqual(response.status_code, 200)
+        self.csrf = response.json["csrf"]
+
+    def tearDown(self):
+        self.environment.stop()
+        self.temp.cleanup()
+
+    def post(self, path, data):
+        return self.admin.post(path, json=data, base_url=BASE, headers={"Origin": BASE, "X-CSRF-Token": self.csrf})
+
+    def setup_bank(self, mapped=True, dry_run=False):
+        response = self.post("/api/profiles", {"id": "person-one", "name": "Test profile", "config": {"mode": "importer", "dry_run": dry_run, "importer_profiles": IMPORTER}})
+        self.assertEqual(response.status_code, 200)
+        response = self.post("/api/link/start", {"profile": "person-one", "key": "bank-one"})
+        self.assertEqual(response.status_code, 200, response.json)
+        session_id = response.json["id"]
+        response = self.post(f"/api/link/{session_id}/finish", {"public_token": "synthetic-public-token", "institution": {"institution_id": "bank-one", "name": "Test Bank"}, "link_session_id": "synthetic-session"})
+        self.assertEqual(response.status_code, 200, response.json)
+        self.post("/api/connections/bank-one/action", {"action": "accounts"})
+        if mapped:
+            self.configure()
+        return session_id
+
+    def configure(self):
+        return self.post("/api/connections/bank-one/configure", {"accounts": {"checking": {"firefly_account_id": 7, "currency": "CAD", "importer_profile": "standard"}}, "ignore_accounts": []})
+
+    def test_login_csrf_and_public_route_isolation(self):
+        outsider = self.app.test_client()
+        self.assertEqual(outsider.get("/api/state", base_url=BASE).status_code, 401)
+        self.assertEqual(self.admin.post("/api/profiles", json={}, base_url=BASE).status_code, 403)
+        for path in ("/", "/health", "/api/state", "/api/login", "/assets/admin.js", "/config/state.sqlite", "/openapi.json"):
+            self.assertEqual(self.webhook.get(path).status_code, 404, path)
+        self.assertEqual(self.webhook.get("/webhooks/plaid").status_code, 405)
+        self.assertEqual(self.webhook.options("/webhooks/plaid").status_code, 405)
+        response = self.admin.get("/", base_url=BASE)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+        response.close()
+        response = self.admin.get("/assets/admin.js", base_url=BASE)
+        self.assertEqual(response.status_code, 200)
+        response.close()
+        self.post("/api/logout", {})
+        self.assertEqual(self.admin.get("/api/state", base_url=BASE).status_code, 401)
+
+    def test_login_rate_limit_and_wrong_origin(self):
+        outsider = self.app.test_client()
+        for _ in range(5):
+            self.assertEqual(outsider.post("/api/login", json={"password": "wrong"}, base_url=BASE, headers={"Origin": BASE}).status_code, 401)
+        self.assertEqual(outsider.post("/api/login", json={"password": PASSWORD}, base_url=BASE, headers={"Origin": BASE}).status_code, 429)
+        self.assertEqual(outsider.post("/api/login", json={}, base_url=BASE, headers={"Origin": "https://evil.example"}).status_code, 403)
+
+    def test_link_exchange_update_and_token_boundaries(self):
+        session_id = self.setup_bank()
+        snapshot = self.admin.get("/api/state", base_url=BASE).get_data(as_text=True)
+        self.assertNotIn("synthetic-access-token", snapshot)
+        self.assertNotIn("synthetic-link-token", snapshot)
+        self.assertNotIn(b"synthetic-access-token", (self.root / "state.db").read_bytes())
+        request = next(p for path, p in self.plaid.calls if path == "/link/token/create")
+        self.assertEqual(request["products"], ["transactions"])
+        self.assertEqual(request["webhook"], "https://hooks.example.com/webhooks/plaid")
+        self.assertEqual(self.post(f"/api/link/{session_id}/finish", {}).status_code, 200)
+        updated = self.post("/api/link/start", {"profile": "person-one", "key": "bank-one", "update": True})
+        self.assertEqual(updated.status_code, 200)
+        payload = self.plaid.calls[-1][1]
+        self.assertEqual(payload["products"], [])
+        self.assertEqual(payload["access_token"], "synthetic-access-token")
+        self.assertEqual(self.post(f"/api/link/{updated.json['id']}/finish", {}).status_code, 200)
+        self.assertEqual(sum(path == "/item/public_token/exchange" for path, _ in self.plaid.calls), 1)
+
+    def test_webhook_signatures_tampering_replay_unknown_and_identical_new_events(self):
+        self.setup_bank()
+        payload = {"item_id": "item-one", "webhook_type": "TRANSACTIONS", "webhook_code": "SYNC_UPDATES_AVAILABLE", "environment": "sandbox"}
+        raw, token = self.plaid.signed(payload)
+        self.assertEqual(self.webhook.post("/webhooks/plaid", data=raw).status_code, 401)
+        self.assertEqual(self.webhook.post("/webhooks/plaid", data=raw + b" ", headers={"Plaid-Verification": token}).status_code, 401)
+        old_raw, old_token = self.plaid.signed(payload, issued=time.time() - 301)
+        self.assertEqual(self.webhook.post("/webhooks/plaid", data=old_raw, headers={"Plaid-Verification": old_token}).status_code, 401)
+        for _ in range(2):
+            self.assertEqual(self.webhook.post("/webhooks/plaid", data=raw, headers={"Plaid-Verification": token}).status_code, 200)
+        raw2, token2 = self.plaid.signed(payload, issued=time.time() + 1)
+        self.assertEqual(self.webhook.post("/webhooks/plaid", data=raw2, headers={"Plaid-Verification": token2}).status_code, 200)
+        raw3, token3 = self.plaid.signed({**payload, "item_id": "unknown"})
+        self.assertEqual(self.webhook.post("/webhooks/plaid", data=raw3, headers={"Plaid-Verification": token3}).status_code, 200)
+        snapshot = self.db.snapshot()
+        self.assertEqual(len(snapshot["receipts"]), 3)
+        self.assertEqual(sum(r["state"] == "queued" for r in snapshot["jobs"]), 1)
+        self.assertEqual(snapshot["receipts"][0]["outcome"], "unknown_item")
+
+    def test_verification_expired_key_and_rotation(self):
+        verifier = WebhookVerifier(self.plaid)
+        raw, token = self.plaid.signed({})
+        verifier.verify(raw, token)
+        self.plaid.jwk["expired_at"] = time.time() - 1
+        verifier.keys.clear()
+        with self.assertRaises(ValueError):
+            verifier.verify(raw, token)
+
+    def test_staging_survives_mapping_failure_then_exports_csv_and_sidecar(self):
+        self.setup_bank(mapped=False)
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        worker.run_once()
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT cursor FROM cursors WHERE item_key='bank-one'").fetchone()[0], "cursor-1")
+            self.assertEqual(conn.execute("SELECT count(*) FROM batches WHERE state='pending'").fetchone()[0], 1)
+        self.assertEqual(self.db.snapshot()["runs"][0]["status"], "awaiting_configuration")
+        self.configure()
+        # Restart objects against the same encrypted database.
+        worker = Worker(Database(self.db.path, self.db.key.decode()), self.plaid, self.root / "exports")
+        worker.run_once()
+        files = list((self.root / "exports").rglob("*.csv"))
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].with_suffix(".json").exists())
+        self.assertIn("plaid:bank-one:tx-1", files[0].read_text())
+        snapshot = self.db.snapshot()
+        self.assertTrue(any(row["status"] == "exported_awaiting_importer" for row in snapshot["account_runs"]))
+        with Store(self.db.path) as store:
+            self.assertEqual(store.seen("plaid:bank-one:tx-1")[1], "exported")
+
+    def test_delivery_failure_preserves_staged_batch_for_retry(self):
+        self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        with patch("service_worker.CsvExporter.write", side_effect=SyncError("test failure")):
+            worker.run_once()
+        snapshot = self.db.snapshot()
+        self.assertEqual(snapshot["jobs"][0]["state"], "queued")
+        self.assertEqual(snapshot["account_runs"][0]["status"], "failed")
+        with self.db.connect() as conn:
+            conn.execute("UPDATE jobs SET available=0")
+        worker.run_once()
+        self.assertEqual(len(list((self.root / "exports").rglob("*.csv"))), 1)
+
+    def test_dry_run_does_not_advance_or_deliver(self):
+        self.setup_bank(dry_run=True)
+        Worker(self.db, self.plaid, self.root / "exports").run_once()
+        with Store(self.db.path) as store:
+            self.assertIsNone(store.cursor("bank-one"))
+            self.assertIsNone(store.seen("plaid:bank-one:tx-1"))
+        self.assertEqual(self.db.snapshot()["runs"][0]["status"], "dry_run")
+        self.assertFalse((self.root / "exports").exists())
+
+    def test_atomic_csv_marks_rollback_before_commit(self):
+        with self.assertRaises(RuntimeError):
+            with CsvDeliveryStore(self.db.path) as store:
+                store.mark("fake-id", "fingerprint", "exported")
+                raise RuntimeError("synthetic interruption")
+        with Store(self.db.path) as store:
+            self.assertIsNone(store.seen("fake-id"))
+
+    def test_direct_partial_failure_records_success_and_recovers_without_duplicates(self):
+        self.setup_bank()
+        self.post("/api/profiles", {"id": "person-one", "name": "Direct", "config": {"mode": "direct", "dry_run": False,
+            "firefly_url": "http://firefly.internal", "firefly_token": "synthetic-firefly-token"}})
+        second = {**TX, "transaction_id": "tx-2"}
+        self.plaid.updates = [([TX, second], [], [], "cursor-1")]
+        class Destination:
+            def __init__(self):
+                self.ids, self.created, self.fail = {}, [], True
+            def find(self, ext_id):
+                return self.ids.get(ext_id)
+            def store(self, tx, mapping, ext_id):
+                if tx["transaction_id"] == "tx-2" and self.fail:
+                    raise SyncError("synthetic failure")
+                self.created.append(ext_id)
+                self.ids[ext_id] = str(len(self.created))
+                return self.ids[ext_id]
+        destination = Destination()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        with patch("service_worker.Firefly", return_value=destination):
+            worker.run_once()
+            failed = self.db.snapshot()["account_runs"][0]
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["counts"]["delivered"], 1)
+            destination.fail = False
+            with self.db.connect() as conn:
+                conn.execute("UPDATE jobs SET available=0")
+            worker.run_once()
+        self.assertEqual(destination.created, ["plaid:bank-one:tx-1", "plaid:bank-one:tx-2"])
+        self.assertEqual(self.db.snapshot()["runs"][0]["status"], "success")
+
+    def test_csv_retry_keeps_successful_accounts_and_reconciles_modified_removed(self):
+        self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        worker.run_once()
+        self.plaid.updates = [([], [{**TX, "amount": 99}], [], "cursor-2")]
+        self.db.enqueue("bank-one", "test_modified")
+        worker.run_once()
+        self.assertTrue(any(r["status"] == "review_modified" for r in self.db.snapshot()["reconciliation"]))
+        self.post("/api/reconciliation", {"external_id": "plaid:bank-one:tx-1"})
+        self.assertFalse(self.db.snapshot()["reconciliation"])
+        self.plaid.updates = [([], [{**TX, "amount": 101}], [], "cursor-next")]
+        self.db.enqueue("bank-one", "test_modified_again")
+        worker.run_once()
+        self.assertEqual(self.db.snapshot()["reconciliation"][0]["status"], "review_modified")
+        self.plaid.updates = [([], [], [{"transaction_id": "tx-1", "account_id": "checking"}], "cursor-3")]
+        self.db.enqueue("bank-one", "test_removed")
+        worker.run_once()
+        self.assertEqual(self.db.snapshot()["reconciliation"][0]["status"], "review_removed")
+        self.assertEqual(len(list((self.root / "exports").rglob("*.csv"))), 1)
+
+    def test_job_lease_coalescing_expiry_and_fencing(self):
+        self.setup_bank()
+        job = self.db.claim()
+        self.assertIsNone(self.db.claim())
+        self.db.enqueue("bank-one", "another_event")
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT again FROM jobs WHERE id=?", (job["id"],)).fetchone()[0], 1)
+            conn.execute("UPDATE jobs SET lease_until=0")
+        recovered = self.db.claim()
+        self.assertEqual(job["id"], recovered["id"])
+        with self.assertRaises(RuntimeError):
+            self.db.lease(job)
+        self.db.lease(recovered)
+
+    def test_encrypted_export_import_and_migration_preserves_legacy_cursor(self):
+        self.setup_bank()
+        exported = self.post("/api/export", {"profile": "person-one", "password": "synthetic export password"})
+        self.assertEqual(exported.status_code, 200)
+        self.assertNotIn("synthetic-access-token", exported.get_data(as_text=True))
+        document = decrypt_export(exported.json, "synthetic export password")
+        self.assertEqual(document["items"][0]["access_token"], "synthetic-access-token")
+        with self.assertRaises(ValueError):
+            decrypt_export(exported.json, "wrong")
+        other = Database(self.root / "other.db", Fernet.generate_key().decode())
+        with Store(other.path) as store:
+            store.advance("bank-one", "saved-legacy-cursor")
+            store.mark("plaid:bank-one:historic", "fp", "imported")
+        self.assertEqual(import_document(other, {"profile": "person-two", "document": exported.json, "password": "synthetic export password"}, "sandbox"), 1)
+        with Store(other.path) as store:
+            self.assertEqual(store.cursor("bank-one"), "saved-legacy-cursor")
+            self.assertEqual(store.seen("plaid:bank-one:historic")[1], "imported")
+        self.assertEqual(other.connection("bank-one")["profile"], "person-two")
+        with self.assertRaises(InvalidToken):
+            Database(other.path, Fernet.generate_key().decode())
+
+    def test_second_persona_partial_account_configuration(self):
+        self.setup_bank()
+        # A second profile has USD savings plus an ignored card, different from
+        # persona one's CAD checking. No shared connection keys or ownership.
+        document = {"format": "plaid-firefly-link", "version": 1, "environment": "sandbox", "items": [{
+            "key": "second-bank", "item_id": "item-two", "access_token": "synthetic-second-token", "accounts": {},
+            "ignore_accounts": ["card"], "accounts_metadata": [{"account_id": "savings", "name": "Savings", "balances": {"current": None, "iso_currency_code": "USD"}}, {"account_id": "card", "name": "Card"}]}]}
+        response = self.post("/api/import", {"profile": "person-two", "document": document})
+        self.assertEqual(response.status_code, 200)
+        second = self.db.connection("second-bank")
+        self.assertEqual(second["config"]["ignore_accounts"], ["card"])
+        self.assertIsNone(second["metadata"][0]["balances"]["current"])
+        self.assertEqual(second["profile"], "person-two")
+        self.assertEqual(self.db.connection("bank-one")["profile"], "person-one")
+
+    def test_disconnect_revokes_and_cancels_without_removing_history(self):
+        self.setup_bank()
+        self.assertEqual(self.post("/api/connections/bank-one/action", {"action": "disconnect"}).status_code, 200)
+        self.assertEqual(self.db.connection("bank-one")["status"], "disconnected")
+        self.assertEqual(self.db.connection("bank-one")["access_token"], "")
+        self.assertEqual(self.db.snapshot()["jobs"][0]["state"], "cancelled")
+        self.assertTrue(any(path == "/item/remove" for path, _ in self.plaid.calls))
+
+
+class PaginationTests(unittest.TestCase):
+    def test_mutation_restarts_entire_stream(self):
+        client = PlaidClient("sandbox")
+        pages = [{"added": [TX], "modified": [], "removed": [], "next_cursor": "page", "has_more": True},
+            PlaidFailure("TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"),
+            {"added": [], "modified": [], "removed": [], "next_cursor": "done", "has_more": False}]
+        cursors = []
+        def call(_path, data):
+            cursors.append(data.get("cursor"))
+            page = pages.pop(0)
+            if isinstance(page, Exception):
+                raise page
+            return page
+        client.call = call
+        self.assertEqual(client.fetch("synthetic", "initial"), ([], [], [], "done"))
+        self.assertEqual(cursors, ["initial", "page", "initial"])
+
+
+if __name__ == "__main__":
+    unittest.main()

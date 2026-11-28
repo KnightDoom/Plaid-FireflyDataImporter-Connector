@@ -520,18 +520,23 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                  firefly: Firefly, exporter: CsvExporter | None, client_id: str,
                  secret: str, host: str, dry_run: bool,
                  record_balances: bool = False,
-                 balance_history: BalanceHistoryExporter | None = None) -> tuple[int, int]:
+                 balance_history: BalanceHistoryExporter | None = None,
+                 updates: tuple | None = None, advance_cursor: bool = True,
+                 start_date: str | None = None, lease_guard=None) -> tuple[int, int]:
     item_key = item["key"]
     if not item_key.replace("-", "").replace("_", "").isalnum():
         raise SyncError("Item key should contain only letters, numbers, '_' or '-'")
     old_cursor = store.cursor(item_key)
-    added, modified, removed, new_cursor = fetch_updates(session, item, client_id, secret, host, old_cursor)
+    added, modified, removed, new_cursor = (updates if updates is not None else
+        fetch_updates(session, item, client_id, secret, host, old_cursor))
+    if lease_guard:
+        lease_guard()
     LOG.info("Item %s: %d added, %d modified, %d removed events", item_key,
              len(added), len(modified), len(removed))
     accounts = item.get("accounts", {})
     ignored = set(item.get("ignore_accounts", []))
     # Detect final posted state for each ID. Added and modified may overlap pages.
-    cutoff = os.getenv("IMPORT_START_DATE", "").strip()
+    cutoff = (os.getenv("IMPORT_START_DATE", "") if start_date is None else start_date).strip()
     if cutoff:
         try:
             date.fromisoformat(cutoff)
@@ -558,14 +563,14 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
         fp = fingerprint(tx)
         known = store.seen(ext_id)
         if known:
-            if known[0] != fp and known[1] in ("imported", "exported", "review_modified", "review_removed"):
+            if known[0] != fp and known[1] in ("imported", "exported", "review_modified", "review_removed", "review_acknowledged"):
                 LOG.warning("An already-imported transaction changed; manual reconciliation required")
                 review += 1
                 if not dry_run:
                     store.mark(ext_id, fp, "review_modified")
             continue
         # Authoritative search makes recovery safe when an earlier POST succeeded but sqlite did not update.
-        found = None if dry_run else firefly.find(ext_id)
+        found = None if dry_run or exporter is not None else firefly.find(ext_id)
         if found:
             if not dry_run:
                 store.mark(ext_id, fp, "imported", found)
@@ -575,12 +580,16 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
 
     imported = 0
     for account_id, txs in candidate.items():
+        if lease_guard:
+            lease_guard()
         if dry_run:
             LOG.info("DRY RUN: would import %d transactions into mapped account", len(txs))
             imported += len(txs)
             continue
         if exporter is None:
             for tx in txs:
+                if lease_guard:
+                    lease_guard()
                 ext_id = tx["_external_id"]
                 # Check again when doing writes to survive partial previous attempts.
                 existing = firefly.find(ext_id)
@@ -624,7 +633,7 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                 LOG.info("Item %s balance snapshot at %s: account %s current=%s %s",
                          item_key, pulled_at, account.get("account_id", ""),
                          balances.get("current"), currency)
-    if not dry_run:
+    if not dry_run and advance_cursor:
         store.advance(item_key, new_cursor)
     LOG.info("Item %s finished: %d imported, %d review flags, cursor %s",
              item_key, imported, review, "preserved (dry-run)" if dry_run else "advanced")
@@ -668,7 +677,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        from service_locking import service_lock
+        with service_lock(os.getenv("STATE_DB", "/config/state.sqlite")):
+            sys.exit(main())
     except (SyncError, KeyError, ValueError, sqlite3.Error) as exc:
         # Do not log HTTP bodies, credentials, or full Plaid transactions.
         LOG.error("Sync aborted: %s", exc)

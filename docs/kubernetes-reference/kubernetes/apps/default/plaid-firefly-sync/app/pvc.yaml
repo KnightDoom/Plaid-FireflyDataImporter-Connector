@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: plaid-firefly-sync
+  name: plaid-firefly-config
   namespace: default
 spec:
   accessModes:
@@ -9,4 +9,19 @@ spec:
   resources:
     requests:
       storage: 1Gi
-  # Add storageClassName matching the CSI StorageClass you use for durable PVCs.
+  # Use a CSI class with local filesystem semantics for SQLite WAL.
+  # storageClassName: REPLACE_WITH_LOCAL_FILESYSTEM_CLASS
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: plaid-firefly-exports
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  # Mount this claim into Firefly Data Importer when using CSV mode.
+  # storageClassName: REPLACE_WITH_STORAGE_CLASS

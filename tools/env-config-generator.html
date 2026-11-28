@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Plaid → Firefly .env generator</title>
+  <title>Plaid → Firefly deployment configurator</title>
   <style>
     :root {
       color-scheme: light;
@@ -155,23 +155,22 @@
   <main>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <div class="intro">
-      <h1>Plaid → Firefly .env generator</h1>
-      <p>Build the JSON values used by <code>.env</code> for this connector. This is a standalone page: save it locally or open it directly from the repository with <code>file://</code>. Account lookups are optional and use Firefly directly or the local Plaid proxy.</p>
+      <h1>Plaid → Firefly deployment configurator</h1>
+      <p>Build the single root <code>.env</code> used by the dashboard, webhook, worker, host tools, and optional legacy sync. Open this standalone page directly from the repository. Account lookups are optional.</p>
       <div class="notice"><p><strong>Keep this page private.</strong> Plaid and Firefly credentials, account mappings, and tokens are sensitive. Firefly lookup sends credentials to the configured Firefly URL; Plaid lookup sends them to the local proxy, which forwards them to Plaid over HTTPS. Only use this page on a trusted machine.</p></div>
     </div>
 
     <section class="section" id="runtime-settings">
       <div class="section-title">
         <div>
-          <h2>Runtime settings</h2>
-          <p class="help">These values become the non-JSON settings in the generated <code>.env</code> block. Start <code>python tools/account_lookup_proxy.py</code> before loading Plaid accounts.</p>
+          <h2>Plaid and legacy sync</h2>
+          <p class="help">Plaid settings also serve the dashboard. Firefly settings below are for one-time migration or legacy sync; dashboard profile settings live in SQLite. Start <code>python tools/account_lookup_proxy.py</code> before loading Plaid accounts.</p>
         </div>
         <button type="button" id="load-firefly-accounts" class="secondary">Load Firefly accounts</button>
       </div>
       <div class="grid">
         <label><span>PLAID_ENV</span><select data-runtime="PLAID_ENV">
           <option value="sandbox" selected>sandbox</option>
-          <option value="development">development</option>
           <option value="production">production</option>
         </select></label>
         <label><span>MODE</span><select data-runtime="MODE">
@@ -179,7 +178,10 @@
           <option value="importer">importer</option>
         </select></label>
         <label><span>PLAID_CLIENT_ID</span><input data-runtime="PLAID_CLIENT_ID" autocomplete="off" placeholder="Your Plaid client ID"></label>
-        <label><span>PLAID_SECRET</span><input data-runtime="PLAID_SECRET" type="password" autocomplete="off" placeholder="Your Plaid secret"></label>
+        <label><span>PLAID_SECRET (host tools / legacy only)</span><input data-runtime="PLAID_SECRET" type="password" autocomplete="off" placeholder="Service reads SECRETS_DIR/plaid_secret"></label>
+        <label><span>PLAID_WEBHOOK_URL</span><input data-runtime="PLAID_WEBHOOK_URL" type="url" placeholder="https://plaid-firefly-hooks.example.com/webhooks/plaid"></label>
+        <label><span>PLAID_LINK_CUSTOMIZATION_NAME</span><input data-runtime="PLAID_LINK_CUSTOMIZATION_NAME" value="default"></label>
+        <label><span>PLAID_REDIRECT_URI (optional registered OAuth return URL)</span><input data-runtime="PLAID_REDIRECT_URI" type="url" placeholder="Private HTTPS dashboard URL, if registered"></label>
         <label><span>FIREFLY_URL</span><input data-runtime="FIREFLY_URL" type="url" placeholder="http://host.docker.internal:8080"></label>
         <label><span>FIREFLY_TOKEN</span><input data-runtime="FIREFLY_TOKEN" type="password" autocomplete="off" placeholder="Your Firefly token"></label>
         <label><span>DRY_RUN</span><select data-runtime="DRY_RUN">
@@ -202,12 +204,50 @@
     </section>
 
     <section class="section">
+      <h2>Dashboard, webhook and sign-in</h2>
+      <p class="help">Keep the dashboard on a private LAN/VPN. Publish only the Plaid webhook route through a public HTTPS reverse proxy. The Authentik client secret may be set here or in <code>SECRETS_DIR/authentik_client_secret</code>.</p>
+      <div class="grid">
+        <label><span>ADMIN_ORIGIN</span><input data-runtime="ADMIN_ORIGIN" type="url" placeholder="https://plaid-firefly.example.com"></label>
+        <label><span>ADMIN_BIND_ADDRESS</span><input data-runtime="ADMIN_BIND_ADDRESS" value="127.0.0.1"></label>
+        <label><span>ADMIN_PORT</span><input data-runtime="ADMIN_PORT" type="number" value="8080" min="1" max="65535"></label>
+        <label><span>WEBHOOK_PORT</span><input data-runtime="WEBHOOK_PORT" type="number" value="8081" min="1" max="65535"></label>
+        <label><span>ADMIN_ALLOW_HTTP (private testing only)</span><select data-runtime="ADMIN_ALLOW_HTTP"><option value="false" selected>false</option><option value="true">true</option></select></label>
+        <label><span>ADMIN_AUTH_MODE</span><select data-runtime="ADMIN_AUTH_MODE"><option value="local" selected>local</option><option value="authentik">authentik</option><option value="both">both</option></select></label>
+        <label><span>AUTHENTIK_DISCOVERY_URL</span><input data-runtime="AUTHENTIK_DISCOVERY_URL" type="url" placeholder="https://auth.example.com/application/o/app/.well-known/openid-configuration"></label>
+        <label><span>AUTHENTIK_CLIENT_ID</span><input data-runtime="AUTHENTIK_CLIENT_ID" autocomplete="off"></label>
+        <label><span>AUTHENTIK_CLIENT_SECRET</span><input data-runtime="AUTHENTIK_CLIENT_SECRET" type="password" autocomplete="off" placeholder="Optional if saved in secrets directory"></label>
+        <label><span>AUTHENTIK_ADMIN_GROUPS</span><input data-runtime="AUTHENTIK_ADMIN_GROUPS" value="firefly-admin"></label>
+        <label><span>AUTHENTIK_ADMIN_SUBJECTS (optional)</span><input data-runtime="AUTHENTIK_ADMIN_SUBJECTS"></label>
+        <label><span>AUTHENTIK_GROUPS_CLAIM</span><input data-runtime="AUTHENTIK_GROUPS_CLAIM" value="groups"></label>
+        <label class="grid-wide"><span>AUTHENTIK_ISSUER (optional extra pin)</span><input data-runtime="AUTHENTIK_ISSUER" type="url" placeholder="Usually leave blank; issuer is derived from discovery JSON"></label>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>Storage and host tools</h2>
+      <p class="help">Leave the bind folders empty for named Docker volumes. Container paths must stay under <code>/config</code> and <code>/exports</code>. Secret files are created separately; this page does not write them.</p>
+      <div class="grid">
+        <label><span>SECRETS_DIR</span><input data-runtime="SECRETS_DIR" value="./config/secrets"></label>
+        <label><span>CONFIG_VOLUME_NAME</span><input data-runtime="CONFIG_VOLUME_NAME" value="plaid-firefly-config"></label>
+        <label><span>EXPORT_VOLUME_NAME</span><input data-runtime="EXPORT_VOLUME_NAME" value="plaid-firefly-exports"></label>
+        <label><span>CONFIG_STORAGE (optional host folder)</span><input data-runtime="CONFIG_STORAGE" placeholder="./config/data"></label>
+        <label><span>EXPORT_STORAGE (optional host folder)</span><input data-runtime="EXPORT_STORAGE" placeholder="./exports"></label>
+        <label><span>STATE_DB</span><input data-runtime="STATE_DB" value="/config/state.sqlite"></label>
+        <label><span>EXPORT_ROOT</span><input data-runtime="EXPORT_ROOT" value="/exports"></label>
+        <label><span>TMPDIR</span><input data-runtime="TMPDIR" value="/tmp"></label>
+        <label><span>SERVICE_BIND (container listener)</span><input data-runtime="SERVICE_BIND" value="0.0.0.0"></label>
+        <label><span>PLAID_LINK_PORT (host tool)</span><input data-runtime="PLAID_LINK_PORT" type="number" value="8766" min="1" max="65535"></label>
+        <label><span>PLAID_PROXY_PORT (host tool)</span><input data-runtime="PLAID_PROXY_PORT" type="number" value="8765" min="1" max="65535"></label>
+      </div>
+    </section>
+
+    <section class="section">
       <div class="section-title">
         <div>
           <h2>Load existing configuration</h2>
-          <p class="help">Paste your complete ENV block below. Runtime settings and supported JSON variables are loaded; other variables are ignored. Loaded values replace the matching editor sections.</p>
+          <p class="help">Paste your current <code>.env</code> below. Supported settings and legacy JSON mappings load into the form. Review the generated file before replacing your existing one.</p>
         </div>
-        <button type="button" id="load-existing">Load JSON</button>
+        <button type="button" id="load-existing">Load .env / JSON</button>
       </div>
       <label><span>ENV block</span><textarea id="existing-env" spellcheck="false" placeholder="Paste your .env block here"></textarea></label>
       <details open><summary>Import a Plaid Link export</summary>
@@ -229,11 +269,12 @@
     <section class="section">
       <div class="section-title">
         <div>
-          <h2>1. Banks and accounts</h2>
-          <p class="help">The bank key must match the key used in the destination mapping.</p>
+          <h2>1. Optional legacy banks and accounts</h2>
+          <p class="help">The service dashboard stores new bank connections in SQLite. Include these JSON mappings only for legacy one-shot sync or migration.</p>
         </div>
         <button type="button" id="add-bank">Add bank</button>
       </div>
+      <label><input id="include-legacy" type="checkbox" style="width:auto"> Include legacy bank/account and importer JSON in generated .env</label>
       <div id="bank-list"></div>
     </section>
 
@@ -251,10 +292,10 @@
     <section class="section">
       <div class="toolbar">
         <div>
-          <h2>3. Generate .env values</h2>
-          <p class="help">The output is one-line JSON suitable for pasting after the matching environment variable.</p>
+          <h2>3. Generate .env</h2>
+          <p class="help">Copy the complete output to the single root <code>.env</code>. Bootstrap <code>connector_key</code> and <code>admin_password_hash</code>, then save the Plaid secret in <code>SECRETS_DIR/plaid_secret</code> before starting the service.</p>
         </div>
-        <button type="button" id="generate">Generate JSON</button>
+        <button type="button" id="generate">Generate .env</button>
       </div>
       <div id="errors" aria-live="polite"></div>
       <label for="env-output"><span>Copy-ready .env block</span></label>
@@ -263,6 +304,27 @@
         <span id="status" class="success" aria-live="polite"></span>
         <button type="button" id="copy" class="secondary">Copy .env block</button>
       </div>
+    </section>
+
+    <section class="section" id="kubernetes-output">
+      <div class="toolbar">
+        <div>
+          <h2>4. Kubernetes environment files</h2>
+          <p class="help">Generate the ConfigMap and two Secret templates used by <code>docs/kubernetes-reference/</code>. Copy them into your private Flux repository, replace the Fernet key and password hash placeholders, and encrypt Secret files with sops. Set <code>SECRET_DOMAIN</code> in <code>ks.yaml</code>; the HelmRelease uses your internal/external ingress classes and their default wildcard TLS certificate.</p>
+        </div>
+        <button type="button" id="generate-k8s">Generate Kubernetes YAML</button>
+      </div>
+      <label style="max-width: 280px;"><span>Kubernetes namespace</span><input id="k8s-namespace" value="default" autocomplete="off"></label>
+      <div id="k8s-status" class="success" aria-live="polite"></div>
+      <label for="k8s-configmap"><span>configmap.yaml</span></label>
+      <textarea id="k8s-configmap" class="output" readonly spellcheck="false"></textarea>
+      <button type="button" class="secondary small" data-copy-k8s="k8s-configmap">Copy ConfigMap</button>
+      <label for="k8s-runtime-secret"><span>secret-runtime.sops.yaml — sensitive until encrypted</span></label>
+      <textarea id="k8s-runtime-secret" class="output" readonly spellcheck="false"></textarea>
+      <button type="button" class="secondary small" data-copy-k8s="k8s-runtime-secret">Copy runtime Secret</button>
+      <label for="k8s-admin-secret"><span>secret-admin.sops.yaml — sensitive until encrypted</span></label>
+      <textarea id="k8s-admin-secret" class="output" readonly spellcheck="false"></textarea>
+      <button type="button" class="secondary small" data-copy-k8s="k8s-admin-secret">Copy admin Secret</button>
     </section>
 
     <details class="section" id="diagnostics-panel">
@@ -408,11 +470,18 @@
       const diagnosticStatus = document.getElementById("diagnostic-status");
       const toast = document.getElementById("toast");
       const RUNTIME_ENV_NAMES = [
-        "PLAID_ENV", "PLAID_CLIENT_ID", "PLAID_SECRET", "FIREFLY_URL", "FIREFLY_TOKEN",
-        "MODE", "DRY_RUN", "LOG_LEVEL", "RECORD_ACCOUNT_BALANCES", "IMPORT_START_DATE"
+        "PLAID_ENV", "PLAID_CLIENT_ID", "PLAID_SECRET", "PLAID_WEBHOOK_URL",
+        "PLAID_LINK_CUSTOMIZATION_NAME", "PLAID_REDIRECT_URI", "ADMIN_ORIGIN",
+        "ADMIN_BIND_ADDRESS", "ADMIN_PORT", "WEBHOOK_PORT", "ADMIN_ALLOW_HTTP",
+        "ADMIN_AUTH_MODE", "AUTHENTIK_DISCOVERY_URL", "AUTHENTIK_CLIENT_ID",
+        "AUTHENTIK_CLIENT_SECRET", "AUTHENTIK_ADMIN_GROUPS", "AUTHENTIK_ADMIN_SUBJECTS",
+        "AUTHENTIK_GROUPS_CLAIM", "AUTHENTIK_ISSUER", "SECRETS_DIR",
+        "CONFIG_VOLUME_NAME", "EXPORT_VOLUME_NAME", "CONFIG_STORAGE", "EXPORT_STORAGE",
+        "STATE_DB", "EXPORT_ROOT", "TMPDIR", "SERVICE_BIND", "PLAID_LINK_PORT",
+        "PLAID_PROXY_PORT", "FIREFLY_URL", "FIREFLY_TOKEN", "MODE", "DRY_RUN",
+        "LOG_LEVEL", "RECORD_ACCOUNT_BALANCES", "IMPORT_START_DATE"
       ];
       const JSON_ENV_NAMES = ["PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON"];
-      const PLAID_PROXY_URL = "http://127.0.0.1:8765/plaid/accounts";
       const logs = [];
       let fireflyAccounts = [];
       const plaidAccountsByBank = new WeakMap();
@@ -564,7 +633,7 @@
         button.disabled = true;
         status.textContent = "Loading Plaid accounts...";
         try {
-          const response = await fetch(PLAID_PROXY_URL, {
+          const response = await fetch(`http://127.0.0.1:${runtime.PLAID_PROXY_PORT || "8765"}/plaid/accounts`, {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
             body: JSON.stringify({
@@ -725,6 +794,8 @@
           schema_version: 1,
           exported_at: new Date().toISOString(),
           runtime_settings: collectRuntimeSettings(),
+          kubernetes_namespace: document.getElementById("k8s-namespace").value,
+          include_legacy: document.getElementById("include-legacy").checked,
           existing_env_input: document.getElementById("existing-env").value,
           existing_json_inputs: Object.fromEntries(Array.from(document.querySelectorAll("[data-existing-json]")).map((field) => [field.dataset.existingJson, field.value])),
           banks: Array.from(document.querySelectorAll(".bank-card")).map((card) => ({
@@ -1083,11 +1154,10 @@
       function extractEnvValues(source) {
         const values = {};
         const supported = new Set([...RUNTIME_ENV_NAMES, ...JSON_ENV_NAMES]);
-        const assignments = Array.from(source.matchAll(/^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*/gm));
-        assignments.forEach((match, index) => {
-          if (!supported.has(match[1])) return;
-          let value = source.slice(match.index + match[0].length, assignments[index + 1]?.index ?? source.length).trim();
-          value = value.replace(/\r?\n[ \t]*#[^\n]*/g, "").trim();
+        source.split(/\r?\n/).forEach((line) => {
+          const match = line.match(/^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(.*)$/);
+          if (!match || !supported.has(match[1])) return;
+          let value = match[2].trim();
           if (value.startsWith("'") || value.startsWith('"')) {
             const quote = value[0];
             const end = value.lastIndexOf(quote);
@@ -1095,7 +1165,7 @@
               const quoted = value.slice(0, end + 1);
               value = quote === "'" ? quoted.slice(1, -1) : JSON.parse(quoted);
             }
-          }
+          } else value = value.replace(/[ \t]+#.*$/, "");
           values[match[1]] = value;
         });
         return values;
@@ -1123,6 +1193,9 @@
           const existingItems = parseExistingJson("PLAID_ITEMS_JSON", envValues);
           const existingDestinations = parseExistingJson("IMPORTER_DESTINATIONS_JSON", envValues);
           const existingProfiles = parseExistingJson("IMPORTER_PROFILES_JSON", envValues);
+          if (existingItems !== null || existingDestinations !== null || existingProfiles !== null) {
+            document.getElementById("include-legacy").checked = true;
+          }
           const hasRuntimeValues = RUNTIME_ENV_NAMES.some((name) => Object.prototype.hasOwnProperty.call(envValues, name));
           if (existingItems === null && existingDestinations === null && existingProfiles === null && !hasRuntimeValues) {
             throw new Error("Paste an ENV block containing a supported variable or an individual JSON value before loading.");
@@ -1203,29 +1276,75 @@
         }
       }
 
+      function validateRuntime(runtime) {
+        if (!runtime.PLAID_CLIENT_ID) throw new Error("PLAID_CLIENT_ID is required.");
+        if (!runtime.ADMIN_ORIGIN) throw new Error("ADMIN_ORIGIN is required for the dashboard.");
+        let adminUrl, webhookUrl;
+        try {
+          adminUrl = new URL(runtime.ADMIN_ORIGIN);
+          webhookUrl = new URL(runtime.PLAID_WEBHOOK_URL);
+        } catch (error) { throw new Error("Enter valid admin and webhook URLs."); }
+        if (webhookUrl.protocol !== "https:" || webhookUrl.pathname !== "/webhooks/plaid" ||
+            webhookUrl.search || webhookUrl.hash || webhookUrl.username || webhookUrl.password) {
+          throw new Error("PLAID_WEBHOOK_URL must be a public HTTPS /webhooks/plaid URL.");
+        }
+        if (adminUrl.pathname !== "/" || adminUrl.search || adminUrl.hash || adminUrl.username || adminUrl.password) {
+          throw new Error("ADMIN_ORIGIN must contain only scheme and host (and optional port).");
+        }
+        if (runtime.ADMIN_ORIGIN.startsWith("http://") && runtime.ADMIN_ALLOW_HTTP !== "true") {
+          throw new Error("Set ADMIN_ALLOW_HTTP=true for a private HTTP admin origin, or use HTTPS.");
+        }
+        if (adminUrl.protocol !== "http:" && adminUrl.protocol !== "https:") {
+          throw new Error("ADMIN_ORIGIN must be HTTP or HTTPS.");
+        }
+        if (runtime.ADMIN_AUTH_MODE !== "local" && (!runtime.AUTHENTIK_DISCOVERY_URL || !runtime.AUTHENTIK_CLIENT_ID)) {
+          throw new Error("Authentik sign-in needs its discovery URL and client ID.");
+        }
+        if (runtime.ADMIN_AUTH_MODE !== "local" && !runtime.AUTHENTIK_DISCOVERY_URL.startsWith("https://")) {
+          throw new Error("AUTHENTIK_DISCOVERY_URL must use HTTPS.");
+        }
+      }
+
       function generate() {
         errors.innerHTML = "";
         status.textContent = "";
         diagnosticStatus.textContent = "";
         addLog("INFO", "Generation started.");
         try {
-          const banks = collectBanks();
-          const profiles = collectProfiles();
           const runtime = collectRuntimeSettings();
+          validateRuntime(runtime);
+          const envLine = (name) => `${name}=${serializeEnvValue(runtime[name])}`;
           const outputLines = [
-            `PLAID_ENV=${serializeEnvValue(runtime.PLAID_ENV)}`,
-            `PLAID_CLIENT_ID=${serializeEnvValue(runtime.PLAID_CLIENT_ID)}`,
-            `PLAID_SECRET=${serializeEnvValue(runtime.PLAID_SECRET)}`,
-            `PLAID_ITEMS_JSON=${JSON.stringify({ items: banks.items })}`,
-            `FIREFLY_URL=${serializeEnvValue(runtime.FIREFLY_URL)}`,
-            `FIREFLY_TOKEN=${serializeEnvValue(runtime.FIREFLY_TOKEN)}`,
-            `MODE=${serializeEnvValue(runtime.MODE)}`,
-            `DRY_RUN=${serializeEnvValue(runtime.DRY_RUN)}`,
-            `LOG_LEVEL=${serializeEnvValue(runtime.LOG_LEVEL)}`,
-            `IMPORTER_DESTINATIONS_JSON=${JSON.stringify(banks.destinations)}`,
-            `IMPORTER_PROFILES_JSON=${JSON.stringify(profiles)}`
+            "# Plaid service and optional host-tool credentials",
+            ...["PLAID_ENV", "PLAID_CLIENT_ID", "PLAID_SECRET", "PLAID_WEBHOOK_URL",
+              "PLAID_LINK_CUSTOMIZATION_NAME", "PLAID_REDIRECT_URI"].map(envLine),
+            "", "# Private dashboard and webhook upstream",
+            ...["ADMIN_ORIGIN", "ADMIN_BIND_ADDRESS", "ADMIN_PORT", "WEBHOOK_PORT",
+              "ADMIN_ALLOW_HTTP", "ADMIN_AUTH_MODE"].map(envLine),
+            "", "# Authentik (client secret may instead be in SECRETS_DIR/authentik_client_secret)",
+            ...["AUTHENTIK_DISCOVERY_URL", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_CLIENT_SECRET",
+              "AUTHENTIK_ADMIN_GROUPS", "AUTHENTIK_ADMIN_SUBJECTS", "AUTHENTIK_GROUPS_CLAIM"].map(envLine),
+            "", "# Secrets, volumes, and container paths",
+            ...["SECRETS_DIR", "CONFIG_VOLUME_NAME", "EXPORT_VOLUME_NAME"].map(envLine)
           ];
-          if (runtime.IMPORT_START_DATE) outputLines.push(`IMPORT_START_DATE=${serializeEnvValue(runtime.IMPORT_START_DATE)}`);
+          if (runtime.AUTHENTIK_ISSUER) outputLines.splice(outputLines.indexOf("# Secrets, volumes, and container paths") - 1, 0,
+            envLine("AUTHENTIK_ISSUER"));
+          for (const name of ["CONFIG_STORAGE", "EXPORT_STORAGE"]) {
+            if (runtime[name]) outputLines.push(envLine(name));
+          }
+          outputLines.push(...["STATE_DB", "EXPORT_ROOT", "TMPDIR", "SERVICE_BIND"].map(envLine),
+            "", "# Local browser helpers", ...["PLAID_LINK_PORT", "PLAID_PROXY_PORT"].map(envLine));
+          if (document.getElementById("include-legacy").checked) {
+            const banks = collectBanks();
+            const profiles = runtime.MODE === "importer" ? collectProfiles() : {};
+            outputLines.push("", "# Legacy one-shot sync or one-time migration only",
+              `PLAID_ITEMS_JSON=${JSON.stringify({ items: banks.items })}`,
+              ...["FIREFLY_URL", "FIREFLY_TOKEN", "MODE", "DRY_RUN", "LOG_LEVEL",
+                "RECORD_ACCOUNT_BALANCES"].map(envLine),
+              `IMPORTER_DESTINATIONS_JSON=${JSON.stringify(banks.destinations)}`,
+              `IMPORTER_PROFILES_JSON=${JSON.stringify(profiles)}`);
+            if (runtime.IMPORT_START_DATE) outputLines.push(envLine("IMPORT_START_DATE"));
+          }
           output.value = outputLines.join("\n");
           status.textContent = "Generated successfully. Review the values before saving .env.";
           showToast("success", "ENV configuration generated successfully.");
@@ -1240,6 +1359,82 @@
           errors.appendChild(list);
           showToast("error", `Generation failed: ${error.message}`);
           addLog("ERROR", error.message, error);
+        }
+      }
+
+      function generateKubernetes() {
+        const state = document.getElementById("k8s-status");
+        const configOutput = document.getElementById("k8s-configmap");
+        const runtimeOutput = document.getElementById("k8s-runtime-secret");
+        const adminOutput = document.getElementById("k8s-admin-secret");
+        state.textContent = "";
+        configOutput.value = runtimeOutput.value = adminOutput.value = "";
+        try {
+          const runtime = collectRuntimeSettings();
+          validateRuntime(runtime);
+          if (!runtime.ADMIN_ORIGIN.startsWith("https://")) {
+            throw new Error("Kubernetes admin ingress needs an HTTPS ADMIN_ORIGIN.");
+          }
+          if (runtime.SERVICE_BIND !== "0.0.0.0") {
+            throw new Error("Kubernetes Services need SERVICE_BIND=0.0.0.0 inside the Pod.");
+          }
+          if (runtime.PLAID_REDIRECT_URI && !runtime.PLAID_REDIRECT_URI.startsWith("https://")) {
+            throw new Error("A Kubernetes PLAID_REDIRECT_URI must be registered and use HTTPS.");
+          }
+          if (!runtime.STATE_DB.startsWith("/config/") || !runtime.EXPORT_ROOT.startsWith("/exports")) {
+            throw new Error("The Kubernetes example mounts STATE_DB under /config and EXPORT_ROOT under /exports.");
+          }
+          const namespace = document.getElementById("k8s-namespace").value.trim();
+          if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(namespace)) {
+            throw new Error("Enter a valid Kubernetes namespace.");
+          }
+          const yamlValue = (value) => JSON.stringify(String(value ?? ""));
+          const configNames = ["PLAID_ENV", "PLAID_CLIENT_ID", "PLAID_WEBHOOK_URL",
+            "PLAID_LINK_CUSTOMIZATION_NAME", "ADMIN_ORIGIN", "ADMIN_AUTH_MODE",
+            "AUTHENTIK_DISCOVERY_URL", "AUTHENTIK_CLIENT_ID", "AUTHENTIK_ADMIN_GROUPS",
+            "AUTHENTIK_ADMIN_SUBJECTS", "AUTHENTIK_GROUPS_CLAIM", "STATE_DB", "EXPORT_ROOT",
+            "SERVICE_BIND", "TMPDIR"];
+          const configLines = ["apiVersion: v1", "kind: ConfigMap", "metadata:",
+            "  name: plaid-firefly-sync", `  namespace: ${namespace}`, "data:",
+            ...configNames.map((name) => `  ${name}: ${yamlValue(runtime[name])}`)];
+          for (const name of ["PLAID_REDIRECT_URI", "AUTHENTIK_ISSUER"]) {
+            if (runtime[name]) configLines.push(`  ${name}: ${yamlValue(runtime[name])}`);
+          }
+          configLines.push("  CONNECTOR_KEY_FILE: /run/secrets/connector_key",
+            "  PLAID_SECRET_FILE: /run/secrets/plaid_secret");
+          configOutput.value = configLines.join("\n");
+          runtimeOutput.value = ["# Encrypt with sops before committing.", "apiVersion: v1", "kind: Secret",
+            "metadata:", "  name: plaid-firefly-runtime", `  namespace: ${namespace}`,
+            "type: Opaque", "stringData:",
+            "  connector_key: REPLACE_WITH_FERNET_KEY",
+            `  plaid_secret: ${yamlValue(runtime.PLAID_SECRET || "REPLACE_WITH_PLAID_API_SECRET")}`].join("\n");
+          adminOutput.value = ["# Encrypt with sops before committing.", "apiVersion: v1", "kind: Secret",
+            "metadata:", "  name: plaid-firefly-admin", `  namespace: ${namespace}`,
+            "type: Opaque", "stringData:",
+            `  authentik_client_secret: ${yamlValue(runtime.AUTHENTIK_CLIENT_SECRET || "REPLACE_WITH_AUTHENTIK_CLIENT_SECRET")}`,
+            "  admin_password_hash: REPLACE_WITH_WERKZEUG_PASSWORD_HASH"].join("\n");
+          const adminHost = new URL(runtime.ADMIN_ORIGIN).hostname;
+          const webhookHost = new URL(runtime.PLAID_WEBHOOK_URL).hostname;
+          state.textContent = `Generated for ${namespace}. Match the internal ingress to ${adminHost}, the external ingress to ${webhookHost}, and set ks.yaml SECRET_DOMAIN. Your ingress controllers supply TLS; encrypt both Secrets.`;
+          showToast("success", "Kubernetes environment YAML generated.");
+        } catch (error) {
+          configOutput.value = runtimeOutput.value = adminOutput.value = "";
+          state.textContent = error.message;
+          showToast("error", "Kubernetes YAML generation failed.");
+        }
+      }
+
+      async function copyKubernetes(event) {
+        const field = document.getElementById(event.currentTarget.dataset.copyK8s);
+        if (!field.value) generateKubernetes();
+        if (!field.value) return;
+        try {
+          await navigator.clipboard.writeText(field.value);
+          document.getElementById("k8s-status").textContent = "Copied. Encrypt Secret YAML before saving it to Git.";
+        } catch (error) {
+          field.focus();
+          field.select();
+          document.getElementById("k8s-status").textContent = "Clipboard blocked; press Ctrl/Cmd+C to copy the selected text.";
         }
       }
 
@@ -1338,6 +1533,7 @@
           }));
           bankList.replaceChildren();
           banks.forEach(bank => addBank(bank));
+          document.getElementById("include-legacy").checked = true;
           loadRuntimeSettings({PLAID_ENV: imported.environment});
           document.getElementById("link-export-password").value = "";
           document.getElementById("link-export-input").value = "";
@@ -1352,6 +1548,8 @@
       });
       document.getElementById("load-existing").addEventListener("click", loadExisting);
       document.getElementById("generate").addEventListener("click", generate);
+      document.getElementById("generate-k8s").addEventListener("click", generateKubernetes);
+      document.querySelectorAll("[data-copy-k8s]").forEach((button) => button.addEventListener("click", copyKubernetes));
       document.getElementById("copy").addEventListener("click", copyOutput);
       document.getElementById("export-state").addEventListener("click", exportState);
       document.getElementById("copy-state").addEventListener("click", copyState);

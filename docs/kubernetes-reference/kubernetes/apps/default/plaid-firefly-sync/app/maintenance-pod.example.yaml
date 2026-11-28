@@ -1,0 +1,55 @@
+# Optional one-off maintenance Pod. Do not add this file to kustomization.yaml.
+# Suspend the HelmRelease and stop its Deployment before an offline restore.
+# Replace the image with the same immutable reference as helmrelease.yaml.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: plaid-firefly-maintenance
+  namespace: default
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: console
+      image: ghcr.io/REPLACE_OWNER/REPLACE_REPOSITORY:sha-REPLACE_WITH_COMMIT_SHA
+      command: [python, -c, "import time; time.sleep(86400)"]
+      envFrom:
+        - configMapRef:
+            name: plaid-firefly-sync
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: config
+          mountPath: /config
+        - name: exports
+          mountPath: /exports
+        - name: runtime-secrets
+          mountPath: /run/secrets
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: config
+      persistentVolumeClaim:
+        claimName: plaid-firefly-config
+    - name: exports
+      persistentVolumeClaim:
+        claimName: plaid-firefly-exports
+    - name: runtime-secrets
+      secret:
+        secretName: plaid-firefly-runtime
+        defaultMode: 0440
+    - name: tmp
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi

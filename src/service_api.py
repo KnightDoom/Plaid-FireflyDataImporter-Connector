@@ -1,0 +1,660 @@
+"""Plaid client and distinct private-admin/public-webhook Flask applications."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import jwt
+import requests
+from flask import Flask, abort, jsonify, request, send_from_directory
+from werkzeug.security import check_password_hash
+
+from plaid_firefly import check_importer_profile
+from service_store import Database, identifier, setting, token_digest
+
+HOSTS = {"sandbox": "https://sandbox.plaid.com", "production": "https://production.plaid.com"}
+STATIC = Path(__file__).with_name("web")
+
+
+class PlaidFailure(Exception):
+    def __init__(self, code, request_id="", retryable=False):
+        self.code, self.request_id, self.retryable = code, request_id, retryable
+        super().__init__(code)
+
+
+class PlaidClient:
+    def __init__(self, environment=None, database=None):
+        self.database = database
+        self.environment = environment or os.getenv("PLAID_ENV", "sandbox")
+        if self.environment not in HOSTS:
+            raise ValueError("PLAID_ENV must be sandbox or production.")
+
+    def call(self, path, data=None, timeout=90):
+        credentials = self.database.plaid_credentials(self.environment) if self.database else {"client_id": setting("PLAID_CLIENT_ID"), "secret": setting("PLAID_SECRET")}
+        client_id, secret = credentials.get("client_id"), credentials.get("secret")
+        if not client_id or not secret:
+            raise ValueError("Configure server-side Plaid credentials first.")
+        try:
+            response = requests.post(HOSTS[self.environment] + path,
+                json={**(data or {}), "client_id": client_id, "secret": secret},
+                headers={"Plaid-Version": "2020-09-14"}, timeout=timeout)
+            payload = response.json()
+        except (requests.RequestException, ValueError):
+            raise PlaidFailure("PLAID_UNAVAILABLE", retryable=True) from None
+        if not response.ok:
+            code = payload.get("error_code", "PLAID_ERROR")
+            raise PlaidFailure(code, payload.get("request_id", ""),
+                response.status_code >= 500 or response.status_code == 429 or
+                code in {"INSTITUTION_DOWN", "INSTITUTION_NOT_RESPONDING", "PRODUCT_NOT_READY"})
+        return payload
+
+    def fetch(self, access_token, cursor):
+        start = cursor
+        for _ in range(4):
+            added, modified, removed = [], [], []
+            cursor = start
+            while True:
+                payload = {"access_token": access_token, "count": 500}
+                if cursor:
+                    payload["cursor"] = cursor
+                try:
+                    result = self.call("/transactions/sync", payload)
+                except PlaidFailure as error:
+                    if error.code == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION":
+                        break
+                    raise
+                added.extend(result["added"])
+                modified.extend(result["modified"])
+                removed.extend(result["removed"])
+                cursor = result["next_cursor"]
+                if not result["has_more"]:
+                    return added, modified, removed, cursor
+        raise PlaidFailure("PAGINATION_MUTATION", retryable=True)
+
+
+def public_connection(connection):
+    return {k: v for k, v in connection.items() if k != "access_token"}
+
+
+def account_metadata(payload):
+    return [{k: a.get(k) for k in ("account_id", "name", "official_name", "mask", "type", "subtype", "balances")}
+            for a in payload["accounts"]]
+
+
+def validate_profile(config):
+    if config.get("mode", "importer") not in {"direct", "importer"}:
+        raise ValueError("Mode must be direct or importer.")
+    url = config.get("firefly_url", "")
+    if url and (urlsplit(url).scheme not in {"http", "https"} or not urlsplit(url).hostname or urlsplit(url).username or urlsplit(url).password):
+        raise ValueError("Firefly URL must be http(s), without embedded credentials.")
+    profiles = config.get("importer_profiles", {})
+    if not isinstance(profiles, dict):
+        raise ValueError("Importer profiles must be a JSON object.")
+    for name, profile in profiles.items():
+        identifier(name)
+        check_importer_profile(profile)
+    for key in config:
+        if key not in {"mode", "firefly_url", "firefly_token", "importer_profiles", "dry_run", "import_start_date"}:
+            raise ValueError("Unknown profile configuration field.")
+    if not isinstance(config.get("dry_run", True), bool):
+        raise ValueError("dry_run must be true or false.")
+    if config.get("import_start_date"):
+        from datetime import date
+        date.fromisoformat(config["import_start_date"])
+
+
+def validate_mapping(config, metadata):
+    accounts, ignored = config.get("accounts", {}), config.get("ignore_accounts", [])
+    known = {a["account_id"] for a in metadata}
+    if not isinstance(accounts, dict) or not isinstance(ignored, list) or not set(accounts) <= known or not set(ignored) <= known or set(accounts) & set(ignored):
+        raise ValueError("Map or ignore known accounts; an account cannot be both.")
+    for mapping in accounts.values():
+        if not isinstance(mapping, dict) or not isinstance(mapping.get("firefly_account_id"), int) or mapping["firefly_account_id"] <= 0:
+            raise ValueError("Mapped accounts need a positive Firefly account ID.")
+        if not re.fullmatch(r"[A-Z]{3}", mapping.get("currency", "")):
+            raise ValueError("Mapped accounts need a three-letter ISO currency.")
+        if mapping.get("importer_profile"):
+            identifier(mapping["importer_profile"])
+
+
+def create_admin(database=None, plaid=None, origin=None, password_hash=None, oidc_client=None):
+    db = database or Database()
+    client = plaid or PlaidClient(database=db)
+    origin = (origin or os.getenv("ADMIN_ORIGIN", "https://localhost:8080")).rstrip("/")
+    parsed = urlsplit(origin)
+    insecure = os.getenv("ADMIN_ALLOW_HTTP", "false").lower() == "true"
+    if parsed.scheme != "https" and not (insecure and parsed.scheme == "http"):
+        raise ValueError("Admin origin requires HTTPS; ADMIN_ALLOW_HTTP=true is for private local testing only.")
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment or parsed.username:
+        raise ValueError("ADMIN_ORIGIN must be a single scheme://host:port origin.")
+    auth_mode = os.getenv("ADMIN_AUTH_MODE", "local")
+    if auth_mode not in {"local", "authentik", "both"}:
+        raise ValueError("ADMIN_AUTH_MODE must be local, authentik or both.")
+    password_hash = password_hash or (setting("ADMIN_PASSWORD_HASH") if auth_mode in {"local", "both"} else "")
+    if auth_mode in {"local", "both"} and not password_hash:
+        raise ValueError("ADMIN_PASSWORD_HASH_FILE is required; run init first.")
+    if auth_mode in {"authentik", "both"} and parsed.scheme != "https":
+        raise ValueError("Authentik login requires an HTTPS admin origin.")
+    app = Flask("connector-admin", static_folder=None)
+    app.config.update(MAX_CONTENT_LENGTH=8 * 1024 * 1024, TRUSTED_HOSTS=[parsed.hostname])
+
+    @app.after_request
+    def headers(response):
+        response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self' https://cdn.plaid.com; style-src 'self'; frame-src https://*.plaid.com; connect-src 'self' https://*.plaid.com; img-src 'self' data: https://*.plaid.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
+        return response
+
+    @app.before_request
+    def authenticate():
+        request.admin_session = None
+        if request.method not in {"GET", "HEAD"}:
+            if request.headers.get("Origin") != origin or not request.is_json:
+                abort(403)
+        digest = token_digest(request.cookies.get("connector_admin", ""))
+        with db.connect() as conn:
+            row = conn.execute("SELECT * FROM auth_sessions WHERE digest=? AND expires>?", (digest, time.time())).fetchone()
+        if row and ((row["auth_method"] == "local" and auth_mode == "authentik") or
+                    (row["auth_method"] == "authentik" and auth_mode == "local")):
+            row = None
+        if row:
+            request.admin_session = dict(row)
+        if request.path.startswith("/api/") and request.path not in {"/api/bootstrap", "/api/login"}:
+            if not row:
+                abort(401)
+            if request.method != "GET" and not hmac.compare_digest(request.headers.get("X-CSRF-Token", ""), row["csrf"]):
+                abort(403)
+
+    @app.errorhandler(Exception)
+    def error_response(error):
+        from werkzeug.exceptions import HTTPException
+        if isinstance(error, HTTPException):
+            return jsonify(error=error.name), error.code
+        if isinstance(error, PlaidFailure):
+            return jsonify(error=error.code, request_id=error.request_id), 502
+        if isinstance(error, (ValueError, KeyError, TypeError)):
+            return jsonify(error="Invalid input. Check IDs, mappings, importer profile and server configuration."), 400
+        if isinstance(error, sqlite3.IntegrityError):
+            return jsonify(error="A record with that identifier already exists, or is still in use."), 409
+        # Never log the exception or request: either may contain credentials.
+        return jsonify(error="Operation failed. Check saved state before retrying; secrets were not logged."), 500
+
+    def body():
+        data = request.get_json()
+        if not isinstance(data, dict):
+            raise ValueError("Expected object.")
+        return data
+
+    @app.get("/")
+    def home():
+        return send_from_directory(STATIC, "index.html")
+
+    @app.get("/assets/<name>")
+    def assets(name):
+        if name not in {"admin.js", "admin.css"}:
+            abort(404)
+        return send_from_directory(STATIC, name)
+
+    @app.get("/health")
+    def health():
+        return jsonify(status="ok", role="admin")
+
+    @app.get("/api/bootstrap")
+    def bootstrap():
+        return jsonify(authenticated=bool(request.admin_session), csrf=request.admin_session["csrf"] if request.admin_session else "",
+            environment=client.environment, webhook_configured=bool(os.getenv("PLAID_WEBHOOK_URL")),
+            local_login=auth_mode in {"local", "both"}, sso_login=auth_mode in {"authentik", "both"})
+
+    def issue_session(response, method="local", identity="admin", expires=None, token=None, csrf=None):
+        token, csrf = token or secrets.token_urlsafe(32), csrf or secrets.token_urlsafe(32)
+        expires = expires or time.time() + 3600
+        with db.connect(True) as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE expires<?", (time.time(),))
+            # Rotate any prior local session when authenticating a new identity.
+            conn.execute("DELETE FROM auth_sessions WHERE digest=?", (token_digest(request.cookies.get("connector_admin", "")),))
+            conn.execute("INSERT INTO auth_sessions(digest,csrf,expires,auth_method,identity) VALUES (?,?,?,?,?)", (token_digest(token), csrf, expires, method, identity))
+        response.set_cookie("connector_admin", token, max_age=max(1, int(expires - time.time())), secure=parsed.scheme == "https", httponly=True, samesite="Lax")
+        return response
+
+    if auth_mode in {"authentik", "both"}:
+        from service_oidc import Authentik, register_sso
+        register_sso(app, db, oidc_client or Authentik(), origin, issue_session)
+
+    @app.post("/api/login")
+    def login():
+        if auth_mode == "authentik":
+            abort(403)
+        address = request.remote_addr or "unknown"
+        now = time.time()
+        with db.connect(True) as conn:
+            row = conn.execute("SELECT * FROM login_limits WHERE address=?", (address,)).fetchone()
+            if row and row["started"] > now - 900 and row["failures"] >= 5:
+                abort(429)
+            if not row or row["started"] <= now - 900:
+                conn.execute("INSERT OR REPLACE INTO login_limits VALUES (?,?,0)", (address, now))
+            conn.execute("UPDATE login_limits SET failures=failures+1 WHERE address=?", (address,))
+        password = body().get("password", "")
+        if not isinstance(password, str) or len(password) > 1024 or not check_password_hash(password_hash, password):
+            abort(401)
+        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        with db.connect(True) as conn:
+            conn.execute("DELETE FROM login_limits WHERE address=?", (address,))
+        response = issue_session(jsonify(csrf=csrf), token=token, csrf=csrf)
+        db.audit("login", "admin")
+        return response
+
+    @app.post("/api/logout")
+    def logout():
+        with db.connect() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE digest=?", (request.admin_session["digest"],))
+        response = jsonify(ok=True)
+        response.delete_cookie("connector_admin")
+        return response
+
+    @app.get("/api/state")
+    def state():
+        return jsonify(db.snapshot())
+
+    @app.post("/api/profiles")
+    def save_profile():
+        data = body()
+        profile_id = identifier(data["id"])
+        name = str(data.get("name", profile_id)).strip()[:120]
+        config = data.get("config", {})
+        validate_profile(config)
+        if not config.get("firefly_token"):
+            try:
+                config["firefly_token"] = db.profile(profile_id)["config"].get("firefly_token", "")
+            except ValueError:
+                pass
+        with db.connect() as conn:
+            conn.execute("INSERT INTO profiles VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,config=excluded.config", (profile_id, name, db.encrypt(config)))
+        db.audit("save_profile", profile_id)
+        return jsonify(ok=True)
+
+    @app.post("/api/profiles/<profile_id>/delete")
+    def delete_profile(profile_id):
+        with db.connect() as conn:
+            # Keep disconnected connection history rather than cascade deleting it.
+            if conn.execute("SELECT 1 FROM connections WHERE profile=?", (profile_id,)).fetchone():
+                raise ValueError("Profiles with connection history cannot be deleted; rename/archive instead.")
+            conn.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
+        db.audit("delete_profile", profile_id)
+        return jsonify(ok=True)
+
+    @app.post("/api/connections/<key>/configure")
+    def configure(key):
+        connection = db.connection(key)
+        if connection["status"] == "disconnected":
+            abort(409)
+        data = body()
+        config = {"accounts": data.get("accounts", {}), "ignore_accounts": data.get("ignore_accounts", [])}
+        if data.get("destination"):
+            root = Path(os.getenv("EXPORT_ROOT", "/exports")).resolve()
+            destination = Path(data["destination"]).resolve()
+            if not destination.is_relative_to(root) or destination == root:
+                raise ValueError("Export destination must be a subdirectory of EXPORT_ROOT.")
+            config["destination"] = str(destination)
+        validate_mapping(config, connection["metadata"])
+        with db.connect(True) as conn:
+            if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
+                abort(409)
+            conn.execute("UPDATE connections SET config=?,enabled=? WHERE key=?", (db.encrypt(config), int(bool(data.get("enabled", True))), key))
+            if not data.get("enabled", True):
+                conn.execute("UPDATE jobs SET state='cancelled' WHERE bank_key=? AND state='queued'", (key,))
+            else:
+                db.enqueue(key, "configuration", conn)
+        db.audit("configure_accounts", key)
+        return jsonify(ok=True)
+
+    @app.post("/api/connections/<key>/action")
+    def connection_action(key):
+        connection = db.connection(key)
+        if connection["environment"] != client.environment or connection["status"] == "disconnected":
+            abort(409)
+        action = body().get("action")
+        if action == "sync":
+            job = db.enqueue(key, "manual")
+            if job is None:
+                raise ValueError("Enable this connection first.")
+            return jsonify(job_id=job)
+        if action == "disconnect":
+            # Do not revoke a token while the worker is using it.
+            with db.connect(True) as conn:
+                if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
+                    abort(409)
+                conn.execute("UPDATE connections SET enabled=0 WHERE key=?", (key,))
+                conn.execute("UPDATE jobs SET state='cancelled' WHERE bank_key=? AND state='queued'", (key,))
+            client.call("/item/remove", {"access_token": connection["access_token"]})
+            with db.connect() as conn:
+                conn.execute("UPDATE connections SET status='disconnected',token='' WHERE key=?", (key,))
+                conn.execute("UPDATE batches SET state='cancelled' WHERE bank_key=? AND state='pending'", (key,))
+        elif action in {"accounts", "balance", "webhook"}:
+            if action == "webhook":
+                url = webhook_url()
+                client.call("/item/webhook/update", {"access_token": connection["access_token"], "webhook": url})
+            else:
+                endpoint = "/accounts/balance/get" if action == "balance" else "/accounts/get"
+                payload = {"access_token": connection["access_token"]}
+                if action == "balance":
+                    from datetime import datetime, timezone, timedelta
+                    payload["options"] = {"min_last_updated_datetime": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()}
+                metadata = account_metadata(client.call(endpoint, payload))
+                with db.connect() as conn:
+                    conn.execute("UPDATE connections SET metadata=? WHERE key=?", (db.encrypt(metadata), key))
+        else:
+            raise ValueError("Unknown action.")
+        db.audit(action, key)
+        return jsonify(ok=True)
+
+    def webhook_url():
+        url = os.getenv("PLAID_WEBHOOK_URL", "")
+        if urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
+            raise ValueError("Configure PLAID_WEBHOOK_URL as a public HTTPS receiver URL.")
+        return url
+
+    @app.post("/api/link/start")
+    def link_start():
+        data = body()
+        profile_id, key = identifier(data["profile"]), identifier(data["key"])
+        db.profile(profile_id)
+        update = bool(data.get("update"))
+        countries = data.get("countries", ["CA", "US"])
+        if not isinstance(countries, list) or not countries or not set(countries) <= {"US", "CA"}:
+            raise ValueError("US/CA only.")
+        days = int(data.get("days", 90))
+        if not 1 <= days <= 730:
+            raise ValueError("Invalid history length.")
+        existing = None
+        try:
+            existing = db.connection(key)
+        except ValueError:
+            pass
+        if update:
+            if not existing or existing["profile"] != profile_id or existing["environment"] != client.environment or existing["status"] == "disconnected":
+                raise ValueError("Existing connection required.")
+        elif existing:
+            raise ValueError("Bank key already exists; use update mode.")
+        now = time.time()
+        receiver_url = webhook_url()
+        session_id = secrets.token_urlsafe(24)
+        with db.connect(True) as conn:
+            # One open Link session per profile avoids racing duplicate exchanges.
+            conn.execute("UPDATE link_sessions SET state='expired',completed=?,token='' WHERE expires<? AND state IN ('creating','ready','retry','exchanging')", (now, now))
+            if conn.execute("SELECT 1 FROM link_sessions WHERE profile=? AND state IN ('creating','ready','exchanging') AND expires>?", (profile_id, now)).fetchone():
+                raise ValueError("Close/cancel the existing session before preparing another.")
+            conn.execute("INSERT INTO link_sessions(id,profile,bank_key,mode,state,created,expires,token,allow_duplicate) VALUES (?,?,?,?,?,?,?,?,?)",
+                (session_id, profile_id, key, "update" if update else "new", "creating", now, now + (1800 if update else 14400), "", int(bool(data.get("allow_duplicate")))))
+        payload = {"user": {"client_user_id": profile_id}, "client_name": "Firefly Connector",
+            "language": "en", "country_codes": countries, "products": [] if update else ["transactions"], "webhook": receiver_url}
+        if update:
+            payload["access_token"] = existing["access_token"]
+        else:
+            payload["transactions"] = {"days_requested": days}
+        for variable, field in (("PLAID_REDIRECT_URI", "redirect_uri"), ("PLAID_LINK_CUSTOMIZATION_NAME", "link_customization_name")):
+            if os.getenv(variable):
+                payload[field] = os.environ[variable]
+        try:
+            result = client.call("/link/token/create", payload)
+        except Exception:
+            with db.connect() as conn:
+                conn.execute("UPDATE link_sessions SET state='failed',completed=?,token='' WHERE id=?", (time.time(), session_id))
+            raise
+        with db.connect() as conn:
+            conn.execute("UPDATE link_sessions SET state='ready',token=? WHERE id=?", (db.encrypt(result["link_token"]), session_id))
+        return jsonify(id=session_id, link_token=result["link_token"], profile=profile_id, key=key)
+
+    @app.post("/api/link/<session_id>/finish")
+    def link_finish(session_id):
+        data = body()
+        with db.connect(True) as conn:
+            row = conn.execute("SELECT * FROM link_sessions WHERE id=?", (session_id,)).fetchone()
+            if not row or row["expires"] < time.time():
+                abort(410)
+            row = dict(row)
+            if row["state"] == "success":
+                return jsonify(ok=True, key=row["bank_key"])
+            if row["state"] not in {"ready", "retry"}:
+                abort(409)
+            conn.execute("UPDATE link_sessions SET state='exchanging' WHERE id=?", (session_id,))
+        try:
+            if row["mode"] == "new":
+                institution = data.get("institution") or {}
+                institution_id = institution.get("institution_id")
+                with db.connect() as conn:
+                    duplicate = conn.execute("SELECT key FROM connections WHERE profile=? AND environment=? AND institution_id=? AND status!='disconnected'", (row["profile"], client.environment, institution_id)).fetchone()
+                if duplicate and not row["allow_duplicate"]:
+                    raise ValueError("Institution already linked. Use update or explicitly confirm separate login.")
+                # Re-exchanging the same public token recovers an uncertain response.
+                result = client.call("/item/public_token/exchange", {"public_token": data["public_token"]})
+                with db.connect(True) as conn:
+                    conn.execute("INSERT INTO connections(key,profile,environment,item_id,institution_id,institution_name,token,config,metadata,created) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        (row["bank_key"], row["profile"], client.environment, result["item_id"], institution_id,
+                         str(institution.get("name") or "Bank")[:160], db.encrypt(result["access_token"]), db.encrypt({"accounts": {}, "ignore_accounts": []}), db.encrypt([]), time.time()))
+                    conn.execute("UPDATE link_sessions SET state='success',completed=?,token='',link_session_id=? WHERE id=?", (time.time(), str(data.get("link_session_id", ""))[:200], session_id))
+                    db.enqueue(row["bank_key"], "initial_link", conn)
+            else:
+                with db.connect(True) as conn:
+                    conn.execute("UPDATE connections SET status='linked' WHERE key=?", (row["bank_key"],))
+                    conn.execute("UPDATE link_sessions SET state='success',completed=?,token='',link_session_id=? WHERE id=?", (time.time(), str(data.get("link_session_id", ""))[:200], session_id))
+                    db.enqueue(row["bank_key"], "reauthorization", conn)
+        except Exception:
+            with db.connect() as conn:
+                conn.execute("UPDATE link_sessions SET state='retry' WHERE id=? AND state!='success'", (session_id,))
+            raise
+        db.audit("link_" + row["mode"], row["bank_key"])
+        return jsonify(ok=True, key=row["bank_key"])
+
+    @app.post("/api/link/<session_id>/event")
+    def link_event(session_id):
+        data = body()
+        terminal = data.get("event") == "EXIT"
+        with db.connect() as conn:
+            conn.execute("UPDATE link_sessions SET link_session_id=?,error_code=?,state=CASE WHEN ? AND state IN ('creating','ready','retry') THEN 'closed' ELSE state END,completed=CASE WHEN ? THEN ? ELSE completed END,token=CASE WHEN ? THEN '' ELSE token END WHERE id=?",
+                (str(data.get("link_session_id", ""))[:200], str(data.get("error_code", ""))[:100], terminal, terminal, time.time(), terminal, session_id))
+        return jsonify(ok=True)
+
+    @app.post("/api/recover")
+    def recover():
+        with db.connect(True) as conn:
+            keys = [r[0] for r in conn.execute("SELECT key FROM connections WHERE enabled=1 AND status!='disconnected' AND environment=?", (client.environment,))]
+            for key in keys:
+                db.enqueue(key, "manual_recovery", conn)
+        db.audit("recovery_sync", str(len(keys)))
+        return jsonify(queued=len(keys))
+
+    @app.post("/api/export")
+    def export():
+        data = body()
+        profile_id = identifier(data["profile"])
+        db.profile(profile_id)
+        with db.connect() as conn:
+            keys = [r[0] for r in conn.execute("SELECT key FROM connections WHERE profile=? AND environment=? AND status!='disconnected'", (profile_id, client.environment))]
+        items = []
+        for key in keys:
+            c = db.connection(key)
+            items.append({"key": key, "access_token": c["access_token"], "item_id": c["item_id"],
+                "institution_id": c["institution_id"], "institution_name": c["institution_name"],
+                "accounts_metadata": c["metadata"], **c["config"]})
+        db.audit("sensitive_export", profile_id)
+        document = dict(format="plaid-firefly-link", version=1, environment=client.environment, profile=profile_id, items=items)
+        if data.get("encrypted", True):
+            from service_migrate import encrypt_export
+            document = encrypt_export(document, data.get("password", ""))
+        return jsonify(document)
+
+    @app.post("/api/import")
+    def import_configuration():
+        # JSON/password-encrypted JSON and legacy env migration share one server
+        # implementation; no browser token export is needed for normal operation.
+        from service_migrate import import_document
+        data = body()
+        result = import_document(db, data, client.environment)
+        db.audit("import_configuration", str(result))
+        return jsonify(imported=result)
+
+    @app.post("/api/reconciliation")
+    def reconcile():
+        data = body()
+        ext_id = data.get("external_id", "")
+        # Acknowledgement is not an automatic financial correction.
+        with db.connect() as conn:
+            conn.execute("UPDATE ledger SET status='review_acknowledged' WHERE external_id=? AND status IN ('review_modified','review_removed')", (ext_id,))
+        db.audit("acknowledge_reconciliation", str(ext_id)[:250])
+        return jsonify(ok=True)
+
+    @app.post("/api/maintenance")
+    def maintenance():
+        days = int(body().get("history_days", 90))
+        if not 7 <= days <= 3650:
+            raise ValueError("Retention must be 7–3650 days.")
+        before = time.time() - days * 86400
+        with db.connect(True) as conn:
+            conn.execute("DELETE FROM account_runs WHERE run_id IN (SELECT id FROM runs WHERE finished<?)", (before,))
+            conn.execute("DELETE FROM runs WHERE finished<?", (before,))
+            conn.execute("DELETE FROM link_sessions WHERE expires<?", (before,))
+            conn.execute("DELETE FROM receipts WHERE received<?", (before,))
+            conn.execute("DELETE FROM audit WHERE at<?", (before,))
+            conn.execute("DELETE FROM batches WHERE state IN ('delivered','cancelled') AND created<?", (before,))
+        db.audit("prune_history", str(days))
+        return jsonify(ok=True)
+
+    @app.post("/api/database/export")
+    def export_database():
+        import tempfile
+        from flask import send_file
+        from service_backup import sqlite_snapshot
+        directory = tempfile.TemporaryDirectory()
+        try:
+            path = sqlite_snapshot(db, Path(directory.name) / "connector.sqlite")
+            response = send_file(path, as_attachment=True, download_name="connector.sqlite", mimetype="application/vnd.sqlite3")
+            response.direct_passthrough = False
+            response.call_on_close(directory.cleanup)
+            db.audit("export_sqlite", "database")
+            return response
+        except Exception:
+            directory.cleanup()
+            raise
+
+    @app.post("/api/recovery/export")
+    def export_recovery():
+        from service_backup import export_bundle
+        data = body()
+        result = export_bundle(db, client.environment, data.get("password", ""), data.get("kind", "config"))
+        db.audit("export_recovery", str(data.get("kind", "config")))
+        return jsonify(result)
+
+    @app.post("/api/recovery/import")
+    def import_recovery():
+        from service_backup import import_bundle
+        data = body()
+        document = data["document"]
+        if isinstance(document, str):
+            document = json.loads(document)
+        return jsonify(import_bundle(db, document, data.get("password", ""), client.environment))
+
+    return app
+
+
+class WebhookVerifier:
+    def __init__(self, client):
+        self.client, self.keys, self.lock = client, {}, threading.Lock()
+
+    def verify(self, raw, token):
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != "ES256" or not isinstance(header.get("kid"), str) or len(header["kid"]) > 200:
+            raise ValueError("Invalid signing header.")
+        kid, now = header["kid"], time.time()
+        with self.lock:
+            cached = self.keys.get(kid)
+        if not cached or cached[1] <= now:
+            # Network I/O outside the cache lock prevents concurrent cache misses
+            # from serializing several 5s requests past the webhook deadline.
+            key = self.client.call("/webhook_verification_key/get", {"key_id": kid}, timeout=5)["key"]
+            if key.get("alg") != "ES256" or key.get("kid") != kid or (key.get("expired_at") is not None and key["expired_at"] <= now):
+                raise ValueError("Invalid/expired signing key.")
+            with self.lock:
+                if len(self.keys) >= 64:
+                    self.keys.clear()
+                self.keys[kid] = (key, min(now + 60, key.get("expired_at") or now + 60))
+        else:
+            key = cached[0]
+        claims = jwt.decode(token, jwt.PyJWK.from_dict(key).key, algorithms=["ES256"], options={"require": ["iat", "request_body_sha256"], "verify_aud": False}, leeway=30)
+        issued = claims["iat"]
+        if not isinstance(issued, (int, float)) or not now - 300 <= issued <= now + 30:
+            raise ValueError("Invalid webhook age.")
+        claimed = claims["request_body_sha256"]
+        if not isinstance(claimed, str) or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), claimed):
+            raise ValueError("Body hash mismatch.")
+
+
+def create_webhook(database=None, plaid=None):
+    db = database or Database()
+    client = plaid or PlaidClient(database=db)
+    verifier, slots = WebhookVerifier(client), threading.BoundedSemaphore(4)
+    app = Flask("connector-webhook", static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = 65536
+    rate_lock, timestamps = threading.Lock(), []
+
+    @app.route("/webhooks/plaid", methods=["POST"], provide_automatic_options=False)
+    def receive():
+        now = time.time()
+        with rate_lock:
+            timestamps[:] = [t for t in timestamps if t > now - 60]
+            if len(timestamps) >= 120:
+                return "", 429
+            timestamps.append(now)
+        if not slots.acquire(blocking=False):
+            return "", 503
+        try:
+            raw = request.get_data()
+            token = request.headers.get("Plaid-Verification", "")
+            if not token or len(token) > 8192:
+                return "", 401
+            try:
+                verifier.verify(raw, token)
+            except (jwt.PyJWTError, ValueError, KeyError, TypeError):
+                return "", 401
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("webhook_type", "webhook_code", "item_id")):
+                return "", 400
+            if data.get("environment", client.environment) != client.environment:
+                return "", 400
+            # Identical event bodies can represent genuinely different updates.
+            # Dedup the signed delivery, not the body alone across all time.
+            digest = hashlib.sha256(token.encode() + raw).hexdigest()
+            with db.connect(True, timeout=2) as conn:
+                # Dedup on signed bytes; jobs additionally coalesce by Item.
+                if conn.execute("SELECT 1 FROM receipts WHERE digest=?", (digest,)).fetchone():
+                    return "", 200
+                connection = conn.execute("SELECT key,enabled,status FROM connections WHERE item_id=? AND environment=?", (data["item_id"], client.environment)).fetchone()
+                event_type, code = data["webhook_type"], data["webhook_code"]
+                supported = (event_type == "TRANSACTIONS" and code == "SYNC_UPDATES_AVAILABLE") or (event_type == "ITEM" and code in {"ERROR", "PENDING_DISCONNECT", "PENDING_EXPIRATION", "LOGIN_REPAIRED", "USER_PERMISSION_REVOKED", "USER_ACCOUNT_REVOKED"})
+                outcome = "unknown_item" if not connection else "disconnected" if connection["status"] == "disconnected" else "ignored"
+                if connection and connection["enabled"] and connection["status"] != "disconnected" and supported:
+                    db.enqueue(connection["key"], "webhook_" + code, conn)
+                    outcome = "queued"
+                conn.execute("INSERT INTO receipts VALUES (?,?,?,?,?,?)", (digest, now, data["item_id"], event_type[:80], code[:100], outcome))
+            return "", 200
+        except (PlaidFailure, sqlite3.Error):
+            return "", 503
+        except (ValueError, UnicodeError):
+            return "", 400
+        finally:
+            slots.release()
+
+    @app.errorhandler(Exception)
+    def webhook_error(error):
+        from werkzeug.exceptions import HTTPException
+        return "", error.code if isinstance(error, HTTPException) else 503
+
+    return app

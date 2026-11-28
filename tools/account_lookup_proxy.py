@@ -12,12 +12,31 @@ import os
 import ssl
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("PLAID_PROXY_PORT", "8765"))
+
+
+def proxy_port() -> int:
+    # Match the root .env used by the standalone configurator. A process
+    # environment setting takes precedence for manual overrides.
+    value = "8765"
+    config = Path(__file__).resolve().parents[1] / ".env"
+    if config.exists():
+        for line in config.read_text(encoding="utf-8-sig").splitlines():
+            key, sep, candidate = line.partition("=")
+            if sep and key.strip() == "PLAID_PROXY_PORT":
+                value = candidate.strip().strip("\"'")
+    port = int(os.environ.get("PLAID_PROXY_PORT", value))
+    if not 1 <= port <= 65535:
+        raise ValueError("PLAID_PROXY_PORT must be between 1 and 65535.")
+    return port
+
+
+PORT = proxy_port()
 PLAID_HOSTS = {
     "sandbox": "https://sandbox.plaid.com",
     "development": "https://development.plaid.com",

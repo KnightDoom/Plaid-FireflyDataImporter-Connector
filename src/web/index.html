@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Bank connections · Firefly connector</title>
+  <link rel="stylesheet" href="/assets/admin.css">
+  <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js" defer></script>
+  <script src="/assets/admin.js" defer></script>
+</head>
+<body>
+<header><div><span class="eyebrow">FIREFLY CONNECTOR</span><h1>Bank connections</h1></div><div><span id="environment" class="badge">Private administration</span><button id="logout" class="secondary" hidden>Sign out</button></div></header>
+<main>
+  <p id="status" role="status" aria-live="polite">Connecting to your private service…</p>
+  <section id="login-panel" class="panel narrow" hidden>
+    <h2>Administrator sign in</h2><p>Profiles and financial connection data are available only to the administrator.</p>
+    <p><a id="sso-login" href="/auth/oidc/login" hidden>Sign in with Authentik</a></p>
+    <form id="login-form"><label>Password<input id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></label><button>Sign in</button></form>
+  </section>
+  <div id="workspace" hidden>
+    <nav aria-label="Dashboard"><button data-view="manage" class="active">Profiles &amp; accounts</button><button data-view="history">Activity &amp; results</button><button data-view="transfer">Import, export &amp; maintenance</button><button id="refresh" class="secondary">Refresh</button></nav>
+    <section id="view-manage">
+      <div class="toolbar"><label class="grow">Profile<select id="profile-select"></select></label><button id="new-profile" class="secondary">New profile</button></div>
+      <details class="panel" id="profile-editor" open><summary>Profile &amp; Firefly destination</summary>
+        <form id="profile-form"><div class="grid">
+          <label>Profile ID<input id="profile-id" required pattern="[A-Za-z0-9_-]{1,80}" maxlength="80" placeholder="person-one"></label>
+          <label>Display name<input id="profile-name" required maxlength="120" placeholder="Household finances"></label>
+          <label>Delivery mode<select id="profile-mode"><option value="importer">Data Importer · CSV + JSON files</option><option value="direct">Firefly API · direct import</option></select></label>
+          <label>Write behavior<select id="profile-dry"><option value="true">Dry run · preview without advancing cursors</option><option value="false">Live · fetch and deliver updates</option></select></label>
+          <label>Firefly URL (direct mode)<input id="profile-url" type="url" placeholder="http://firefly:8080"></label>
+          <label>Firefly API token<input id="profile-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved token"></label>
+          <label>Import from date (optional)<input id="profile-start" type="date"></label>
+        </div>
+        <label>Importer profiles JSON<textarea id="profile-importers" rows="8" spellcheck="false" placeholder='{"checking":{"csv":{"columns":[...]},"importer_config":{...}}}'>{}</textarea></label>
+        <p class="help">Paste IMPORTER_PROFILES_JSON from the existing configuration generator, including your complete exported Data Importer configuration. Each mapped account selects one of these named profiles. Files are written under /exports/&lt;bank-key&gt;/.</p>
+        <div class="toolbar"><button>Save profile</button><button id="delete-profile" type="button" class="secondary">Delete empty profile</button></div></form>
+      </details>
+      <section class="panel"><h2>Add or renew a bank</h2><p>Your bank sign-in happens in Plaid Link or the bank website. The account holder must authorize access. Transactions and cached balances are requested; Production connections may incur Plaid charges.</p>
+        <form id="link-form"><div class="grid">
+          <label>Bank key<input id="bank-key" required maxlength="80" pattern="[A-Za-z0-9_-]{1,80}" placeholder="person-one-bank"></label>
+          <label>Bank countries<select id="countries"><option value="CA,US">Canada and United States</option><option value="CA">Canada</option><option value="US">United States</option></select></label>
+          <label>History requested (days)<input id="history-days" type="number" min="1" max="730" value="90" required></label>
+          <label>Connection action<select id="link-mode"><option value="new">Add new connection</option><option value="update">Renew existing connection</option></select></label>
+        </div><label class="check"><input id="separate-login" type="checkbox"> This is a separate login at an already-linked institution (may create a separate billed Item)</label>
+        <div class="toolbar"><button id="prepare-link">Prepare Link</button><button id="open-link" type="button" disabled>Add / renew bank account</button><button id="cancel-link" type="button" class="secondary">Close prepared session</button><button id="retry-link" type="button" class="secondary" hidden>Retry saving Link result</button></div></form>
+      </section>
+      <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
+    </section>
+    <section id="view-history" hidden>
+      <div class="panel"><h2>Pull runs</h2><p>Item-level fetch status. Account delivery can partially succeed; inspect the account results below. Times are shown in your browser’s timezone.</p><div id="runs" class="scroll"></div></div>
+      <div class="panel"><h2>Account delivery results</h2><p>CSV output is exported / awaiting importer confirmation. File creation does not prove that Data Importer completed an import.</p><div id="account-runs" class="scroll"></div></div>
+      <div class="panel"><h2>Connections needing reconciliation</h2><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></div>
+      <div class="panel"><h2>Link sessions</h2><div id="sessions" class="scroll"></div></div>
+      <div class="panel"><h2>Jobs</h2><button id="recover" class="secondary">Queue recovery sync for all enabled banks</button><p class="help">Use after receiver downtime to retrieve current updates once. Normal updates are webhook-driven.</p><div id="jobs" class="scroll"></div></div>
+      <div class="panel"><h2>Verified webhook receipts</h2><div id="receipts" class="scroll"></div></div>
+      <div class="panel"><h2>Administrator audit history</h2><div id="audit" class="scroll"></div></div>
+    </section>
+    <section id="view-transfer" hidden>
+      <div class="panel"><h2>Database &amp; complete recovery</h2>
+        <p>Download a consistent SQLite snapshot, or create a password-encrypted recovery bundle. Login sessions are removed from backups. Raw SQLite requires the matching encryption key, stored separately.</p>
+        <button id="download-sqlite" class="secondary">Download SQLite snapshot</button>
+        <form id="recovery-export-form"><label>Recovery contents<select id="recovery-kind"><option value="config">All profiles, bank connections, Firefly settings &amp; Plaid API secrets</option><option value="database">Full SQLite database, encryption key &amp; Plaid API secrets</option></select></label>
+          <label>Recovery password (12+ characters)<input id="recovery-password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label><button>Download encrypted recovery bundle</button></form>
+        <p class="help">Full bundles contain the database key inside the password-encrypted payload. Protect the bundle and its password separately. CSV files are not included.</p>
+        <details><summary>Restore SQLite or a full database bundle</summary><p>Stop admin, webhook and worker, then open the offline console and choose Restore database. Active services block restore. The command verifies the snapshot, re-encrypts data for this installation, keeps a pre-restore backup and revokes old sessions.</p><pre>docker compose stop admin webhook worker
+docker compose run --rm --no-deps worker console
+docker compose up -d admin webhook worker</pre></details>
+      </div>
+      <div class="panel"><h2>Import profiles &amp; Plaid secrets</h2><p>Use an encrypted configuration recovery bundle to import all profiles and their secrets. Existing IDs are never overwritten. Imported connections start paused; review mappings before enabling them. Plaid credentials apply to the selected environment across the service.</p>
+        <form id="recovery-import-form"><label>Configuration recovery JSON<textarea id="recovery-input" rows="6" spellcheck="false" required></textarea></label><label>Recovery password<input id="recovery-import-password" type="password" autocomplete="off" required></label><button>Import encrypted configuration</button></form>
+      </div>
+      <div class="panel"><h2>Import existing bank configuration</h2><p>Import into a new profile, or an existing profile without changing its destination settings. Existing bank keys cannot be overwritten. Tokens stay encrypted in the database; existing cursors/ledger are retained. Configure the destination in Profiles after import.</p>
+        <form id="import-form"><label>Target profile ID<input id="import-profile" required pattern="[A-Za-z0-9_-]{1,80}"></label><label>Link JSON / encrypted JSON, or legacy configuration object<textarea id="import-document" rows="8" required spellcheck="false"></textarea></label><label>Export password (encrypted JSON only)<input id="import-password" type="password" autocomplete="off"></label><button>Import configuration</button></form>
+      </div>
+      <div class="panel"><h2>Export selected profile</h2><p>Explicit export includes bank access tokens. Encrypted JSON can be opened by the existing environment configurator. Keep the password separate from the file.</p>
+        <form id="export-form"><label>Format<select id="export-format"><option value="encrypted">Password-encrypted JSON</option><option value="plain">Plaintext JSON (sensitive)</option></select></label><label>Export password (12+ characters)<input id="export-password" type="password" autocomplete="new-password"></label><button>Generate export</button></form>
+        <label>Export JSON<textarea id="export-document" rows="8" readonly spellcheck="false"></textarea></label><div class="toolbar"><button id="copy-export" class="secondary">Copy export</button><button id="download-export" class="secondary">Download export</button><button id="clear-export" class="secondary">Clear export</button></div>
+      </div>
+      <div class="panel"><h2>History retention</h2><p>Prune old run/session/receipt history and delivered staging data. Active jobs, pending batches, cursors and import deduplication ledger are preserved. Export files are retained until you remove them through your storage policy.</p><form id="retention-form"><label>Keep history for days<input id="retention-days" type="number" min="7" max="3650" value="90"></label><button>Prune history</button></form></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>

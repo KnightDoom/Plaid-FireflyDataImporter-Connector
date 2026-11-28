@@ -7,9 +7,11 @@ connections, account mappings, connection history, and per-account pull/import
 outcomes. The dashboard stays private; only the Plaid webhook receiver is
 exposed to the internet.
 
-This is an implementation plan, not an implemented service. The Docker image
-currently remains a one-shot worker. No deployment/runtime settings changed in
-this planning update. Existing local tools remain available during migration;
+The service roles, private dashboard, verified webhook, durable worker and
+Compose configuration are implemented. Deployment setup and live Plaid
+verification remain outstanding; the Docker engine was unavailable for building
+the image during development. The legacy one-shot entrypoint remains supported.
+Existing local tools remain available during migration;
 their implementation history is preserved in
 [docs/plaid-link-tool-plan.md](docs/plaid-link-tool-plan.md). Earlier workflow
 wf_e55014bd21757d6e covered those tools, not this new service.
@@ -18,6 +20,9 @@ wf_e55014bd21757d6e covered those tools, not this new service.
 
 - One authenticated administrator manages every profile, bank, account and
   Firefly destination. Profiles are organizational records, not separate logins.
+- Admin authentication supports local password, Authentik OIDC only, or explicit
+  local-plus-SSO fallback. Every SSO identity needs a configured admin group or
+  subject; profiles do not become end-user accounts.
 - Transactions and balances, initially US/Canada. No payments, identity/income
   verification, investments or liabilities.
 - The administrator initiates Link and renewal. Account holders still complete
@@ -38,8 +43,7 @@ runs separate containers from that image, keeping one process role per service.
 | SQLite/export volumes | Internal containers only | Durable configuration, encrypted secrets, jobs, cursors and history |
 
 Keep the existing one-shot worker command for compatibility and recovery.
-Proposed public route: `POST /webhooks/plaid`; finalize endpoint names during
-implementation. The receiver is a separate application/listener: no dashboard,
+Public route: `POST /webhooks/plaid`. The receiver is a separate application/listener: no dashboard,
 login, Link APIs, exports, static files, debug pages or API documentation on it.
 Health endpoints stay private. The reverse proxy rejects other paths/methods.
 
@@ -132,8 +136,8 @@ Deployment secrets remain in environment/secret storage; after migration the
 database becomes authoritative for admin-managed profiles and connections.
 
 Preserve Python 3.12, non-root execution, read-only root filesystem, dropped
-capabilities, dedicated writable volumes and graceful shutdown. Select/pin the
-web framework, JWT/crypto libraries and test tooling during implementation.
+capabilities, dedicated writable volumes and graceful shutdown. The implementation
+uses pinned Flask/Waitress, PyJWT and cryptography dependencies.
 
 ## Sync, delivery and history
 
@@ -192,8 +196,112 @@ public routing cannot expose admin APIs, configuration, credentials or history.
 
 Hostnames and credentials are deployment inputs, not blockers for implementing
 the agreed architecture. No public deployment is authorized by this plan alone.
-No new-service acceptance has been performed; historical tool tests do not
-establish dashboard/webhook correctness.
+Service validation now includes real-signature/SQLite tests, browser/HTTP smoke
+tests with synthetic bank data, and Compose configuration validation. Actual
+Sandbox Link/public delivery and Production prerequisites remain unverified.
+
+## Implementation evidence
+
+Recovery and SSO extension:
+
+- Configuration consolidation: root `.env.example` and `compose.yaml` are now
+  the only environment example and Compose definition. Runtime containers are
+  admin/webhook/worker; legacy sync and maintenance commands run through the
+  worker image's one-shot console menu. Authentik
+  is selected with ADMIN_AUTH_MODE, with an optional secret file in SECRETS_DIR
+  mounted only by admin. Named-volume names and optional host storage folders
+  are configured in the same .env. Superseded examples/overrides were removed.
+  Compose validation checked the three runtime containers, admin
+  secret isolation, SSO mode and host bind-folder variants. Fifteen targeted
+  recovery/OIDC tests pass, including SSO-only startup without a password file.
+- Authentik now accepts AUTHENTIK_CLIENT_SECRET directly in .env (admin only,
+  taking precedence over the optional file). AUTHENTIK_DISCOVERY_URL supplies
+  the exact issuer from its document; AUTHENTIK_ISSUER is an optional extra pin.
+  Discovered issuer/endpoints stay restricted to the trusted HTTPS provider host.
+
+- `service_backup.py` and `service_locking.py` add consistent SQLite downloads,
+  password-encrypted configuration/full database bundles, and exclusive offline
+  restore. Full bundles intentionally wrap the source encryption key and Plaid
+  API credentials; profile bundles include Firefly settings and connection tokens.
+  Runtime sessions are scrubbed. Restore validates before replacement, keeps a
+  pre-restore snapshot, rekeys fields, and revokes old sessions. Every supported
+  service/legacy CLI role participates in the lifecycle lock.
+- Configuration imports preserve ownership, reject collisions, and start new
+  connections paused. Encrypted per-environment imported Plaid credentials take
+  precedence over deployment credentials; normal responses still omit secrets.
+- `service_oidc.py` supports Authentik authorization code/S256 PKCE, server-side
+  single-use state and nonce, signed RS256 issuer/audience/expiry checks, and
+  explicit admin groups/subjects. Local, SSO-only and explicit fallback modes
+  are separate; old local sessions cannot bypass SSO-only mode.
+- Authentik callbacks exist only on the private admin listener. The public
+  receiver is unchanged and exposes no authentication or recovery routes.
+- `compose.yaml` and `.env.example` document all role, secret, storage and provider
+  configuration in one place.
+- Full regression suite passed 56 tests; the final targeted recovery/OIDC suite
+  includes an additional global-issuer/discovery test. Browser tests exercised
+  SQLite/recovery downloads and configuration import, plus a real local HTTPS
+  SSO redirect/callback using a signed synthetic provider. Authentik Compose
+  configuration validation passes. Real Authentik issuer/policies remain to be
+  configured and tested in deployment; no external account settings were changed.
+
+- `src/service_store.py`: encrypted state, migrations extending legacy tables,
+  durable jobs, session storage, leases and safe snapshots.
+- `src/service_api.py`: distinct private and webhook apps, authentication/CSRF,
+  profile/account/Link APIs and signature/body/time verification.
+- `src/service_worker.py`: staged sync stream, resumable delivery, per-account
+  history, partial failures, review flags and cached balance snapshots/history.
+- `src/service_migrate.py`, `src/connector_service.py`: legacy/JSON/encrypted JSON
+  migration, explicit exports, secret bootstrap, roles and consistent backups.
+- `src/web/`: responsive admin dashboard; no public dashboard routes.
+- `compose.yaml`, `.env.example`, `docs/nginx-service.conf.example`
+  and [service setup guide](docs/service.md): same-image role deployment, volumes,
+  secret mounts, private/public routing and operating instructions.
+- `docs/kubernetes-reference/`: app-template 5.3.0 Flux example with one
+  admin/webhook/worker Pod, separate internal/public ingresses, separate admin
+  and runtime Secrets, SQLite/export claims, and a one-off maintenance Pod
+  template. It is a reference; no cluster deployment has been verified.
+- `tests/test_service.py`: authentication, route isolation, signed webhook
+  rejection/replay handling, lease recovery, staging, mapping failures, CSV
+  sidecars, direct partial writes/retry, reconciliation, dry runs and migration.
+- `tests/browser_service.py`: headless Edge exercised actual loopback HTTP APIs
+  and UI for two synthetic personas, mocked Link, CSV/history, encrypted transfer,
+  mobile layout and logout, plus a genuinely signed localhost webhook.
+- Existing portable export tests still assert both standalone HTML helpers match.
+  Live Plaid Link and external HTTPS routing are deliberately not represented by
+  these synthetic checks. See final validation record before rollout.
+
+## Validation and deployment gates
+
+- Full Python suite: 43 tests passed under isolated Python 3.12. Subsequent
+  service-only regression runs cover the final reconciliation and webhook
+  deadline fixes. Legacy Windows DPAPI tests require user encryption access.
+- Headless Edge and actual localhost HTTP smoke tests pass, including all admin
+  APIs, two personas, signed webhook receipt, account CSV/sidecar/history,
+  encrypted transfer, responsive layout and clearing financial UI on logout.
+- Portable HTML export/import tests pass; Compose configuration validates against
+  `.env.example`; Python compilation and whitespace checks pass.
+- Docker image build is unverified because Docker Desktop's Linux engine is
+  stopped/unavailable. No public service has been deployed.
+
+| Deployment task | State | Evidence / remaining action |
+|---|---|---|
+| Sandbox and Production product access for US/CA Transactions/Balance | verified | Fresh MCP Dashboard read reports both environments and country grants |
+| Default Link customization name | verified | Dashboard returns `default`; content/DTM is a separate check |
+| DTM use case, language/country matching and institution prerequisites | cannot_verify | Verify in Dashboard before real Link testing |
+| Local deployment keys and administrator bootstrap | needs_human | Generate privately and supply the environment-specific Plaid secret |
+| Public webhook hostname, TLS and ingress restriction | needs_human | Configure chosen hostname and verify external signature delivery |
+| Item-level receiver URL | needs_human | Set during Link or update migrated Items; Dashboard subscription list is not Item evidence |
+| Redirect registration for desktop popup flow | not_applicable | Initial desktop popup workflow does not require an app redirect; verify separately if one is enabled |
+| Actual Sandbox Link / bank OAuth and public webhook end-to-end | needs_human | Browser test uses a Link stub and synthetic bank data, not a Plaid Sandbox session |
+
+All implementation validation is synthetic; deployment gates above must not be
+represented as passed live integration checks.
+
+Final MCP acceptance: FAIL with CHECK-008 (actual Sandbox Link/OAuth untested)
+and CHECK-009 (deployment/human setup still outstanding). All other applicable
+checks were reported with implementation/test evidence; CHECK-007 is not
+applicable to the chosen desktop popup flow. This verdict is not a rejection of
+local implementation tests or a claim that external deployment has happened.
 
 ## References and maintenance
 

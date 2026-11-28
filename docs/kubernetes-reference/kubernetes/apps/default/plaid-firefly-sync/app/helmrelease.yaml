@@ -1,0 +1,208 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/bjw-s-labs/helm-charts/main/charts/other/app-template/schemas/helmrelease-helm-v2.schema.json
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plaid-firefly-sync
+  namespace: default
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: app-template
+      version: 5.3.0
+      sourceRef:
+        kind: HelmRepository
+        name: bjw-s
+        namespace: flux-system
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    cleanupOnFail: true
+    remediation:
+      strategy: rollback
+      retries: 3
+  values:
+    # One Pod keeps the SQLite WAL, exports and worker on the same filesystem.
+    # Recreate and one replica prevent simultaneous Pods on the same database.
+    controllers:
+      plaid-firefly:
+        replicas: 1
+        strategy: Recreate
+        # Effective when Stakater Reloader is installed in the cluster.
+        annotations:
+          reloader.stakater.com/auto: "true"
+        containers:
+          # Private administrator webpage and profile/Link management.
+          admin:
+            image: &connector-image
+              repository: ghcr.io/REPLACE_OWNER/REPLACE_REPOSITORY
+              tag: sha-REPLACE_WITH_COMMIT_SHA
+              pullPolicy: IfNotPresent
+            command: [python, /app/connector_service.py, admin]
+            envFrom: &shared-config
+              - configMapRef:
+                  name: plaid-firefly-sync
+            env:
+              ADMIN_PASSWORD_HASH_FILE: /run/connector-admin-secrets/admin_password_hash
+              AUTHENTIK_CLIENT_SECRET:
+                valueFrom:
+                  secretKeyRef:
+                    name: plaid-firefly-admin
+                    key: authentik_client_secret
+            probes:
+              # The admin HTTP route validates Host; a TCP probe avoids a
+              # false failure when kubelet uses the Pod IP as Host.
+              liveness: &admin-probe
+                enabled: true
+                type: TCP
+                port: 8080
+                spec:
+                  periodSeconds: 30
+                  timeoutSeconds: 5
+              readiness: *admin-probe
+            securityContext: &container-security
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: [ALL]
+            resources:
+              requests:
+                cpu: 50m
+                memory: 128Mi
+              limits:
+                memory: 512Mi
+
+          # Public HTTPS ingress reaches only this signed Plaid receiver.
+          webhook:
+            image: *connector-image
+            command: [python, /app/connector_service.py, webhook]
+            envFrom: *shared-config
+            probes:
+              liveness: &webhook-probe
+                enabled: true
+                type: TCP
+                port: 8081
+                spec:
+                  periodSeconds: 30
+                  timeoutSeconds: 5
+              readiness: *webhook-probe
+            securityContext: *container-security
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+              limits:
+                memory: 256Mi
+
+          # Portless background sidecar handles durable sync and delivery jobs.
+          worker:
+            image: *connector-image
+            command: [python, /app/connector_service.py, worker]
+            envFrom: *shared-config
+            securityContext: *container-security
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                memory: 1Gi
+
+    defaultPodOptions:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+
+    service:
+      admin:
+        controller: plaid-firefly
+        type: ClusterIP
+        ports:
+          http:
+            port: 8080
+            targetPort: 8080
+      webhook:
+        controller: plaid-firefly
+        type: ClusterIP
+        ports:
+          http:
+            port: 8081
+            targetPort: 8081
+
+    ingress:
+      admin:
+        className: internal # Your 192.168.86.230 ingress-nginx controller.
+        labels:
+          ingress-class: internal # Match your admission webhook objectSelector.
+        annotations:
+          nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+          nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+        hosts:
+          - host: plaid-firefly.${SECRET_DOMAIN} # Match ADMIN_ORIGIN.
+            paths:
+              - path: /
+                pathType: Prefix
+                service:
+                  identifier: admin
+                  port: http
+      webhook:
+        className: external # Your 192.168.86.231 ingress-nginx controller.
+        labels:
+          ingress-class: external # Match your admission webhook objectSelector.
+        annotations:
+          external-dns.kubernetes.io/target: external.${SECRET_DOMAIN}
+          nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+          nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+          # Your external controller permits configuration-snippet annotations.
+          # Signature verification still happens in the webhook application.
+          nginx.ingress.kubernetes.io/configuration-snippet: |
+            if ($request_method != POST) { return 405; }
+        hosts:
+          - host: plaid-firefly-hooks.${SECRET_DOMAIN} # Match PLAID_WEBHOOK_URL.
+            paths:
+              - path: /webhooks/plaid
+                pathType: Exact
+                service:
+                  identifier: webhook
+                  port: http
+      # Both controllers serve the network namespace's default wildcard TLS
+      # certificate. No app-namespace TLS Secret is required for this example.
+
+    persistence:
+      config:
+        existingClaim: plaid-firefly-config
+        globalMounts:
+          - path: /config
+      exports:
+        existingClaim: plaid-firefly-exports
+        globalMounts:
+          - path: /exports
+      runtime-secrets:
+        type: secret
+        name: plaid-firefly-runtime
+        defaultMode: 0440
+        globalMounts:
+          - path: /run/secrets
+            readOnly: true
+      admin-secrets:
+        type: secret
+        name: plaid-firefly-admin
+        defaultMode: 0440
+        advancedMounts:
+          plaid-firefly:
+            admin:
+              - path: /run/connector-admin-secrets
+                readOnly: true
+      tmp:
+        type: emptyDir
+        medium: Memory
+        sizeLimit: 64Mi
+        globalMounts:
+          - path: /tmp
