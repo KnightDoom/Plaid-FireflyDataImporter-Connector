@@ -139,13 +139,15 @@ directories from `IMPORTER_DESTINATIONS_JSON` are retained only when beneath
 `EXPORT_ROOT`; adjust mounts/root deliberately before migration otherwise.
 Never discard a cursor just to make a migration succeed.
 
-Alternatively use the private dashboard's Import view with a plain or encrypted
-Link export. For a legacy JSON payload, supply an object containing
-`PLAID_ENV` and `PLAID_ITEMS_JSON` (JSON object or string), optionally
-`IMPORTER_DESTINATIONS_JSON`. CLI migration also migrates Firefly/profile config;
-dashboard imports let you configure the destination separately. Duplicate bank
-keys cause an atomic rejection, never overwrite another profile. Missing Item
-IDs in legacy configuration are resolved by the worker through `/item/get`.
+In the private dashboard’s **Import, export & maintenance** view, paste a plain
+or encrypted Link export, generated `.env` text, or a JSON object. The `.env`
+import reads the bank, destination, importer profile, and Firefly settings. It
+ignores deployment settings and Plaid API keys. **Preview import** shows the
+effective delivery mode, bank mappings, export directories, importer profiles,
+and conflicts before any changes are saved. A destination-only assignment can
+update existing banks in the selected profile. Import checks for conflicts
+again when you confirm. Missing Item IDs are resolved by the worker through
+`/item/get`.
 
 The database becomes authoritative after migration. Editing legacy
 `PLAID_ITEMS_JSON` no longer changes the service's connections. The Windows
@@ -168,19 +170,37 @@ on your LAN/VPN. The webhook route is never that OAuth return page.
 After exchange, the worker fetches metadata and stages initial updates. Unmapped
 accounts show `awaiting_mapping`; map each desired account or ignore it. Each
 mapping needs a Firefly account ID, currency, and (in importer mode) a named
-importer profile. In the admin portal, open **Profiles & accounts**, create or
-select a profile, and use **Data Importer CSV profiles** to define the CSV
-format and columns. Click **Download mock CSV** on the profile card. The file
-contains a synthetic outflow and inflow formatted using that card's settings.
-Open it in Firefly III Data Importer and match the delimiter and header settings.
-For the default date format, enter `Y-m-d` in Data Importer. Select the default
-asset account if the CSV has no account column. Configure the column roles and
-duplicate detection, and map the connector's External ID column to Firefly's
-External ID role. Download the Data Importer configuration JSON and load the file or paste
-its contents into the same card. Save the connector profile and select the
-named importer profile under **Accounts & mappings**. To reuse profiles from
-the environment configuration generator, paste the `IMPORTER_PROFILES_JSON`
-value into the advanced JSON editor.
+importer profile. To choose an asset account by name, save the profile’s Firefly
+URL and API token and use **Load Firefly accounts** under **Accounts & mappings**.
+Selecting an account fills its ID and currency. Manual ID entry also works.
+In the admin portal, open **Profiles & accounts**, create or
+select a profile, and use **Data Importer CSV profiles**. New cards start with
+all supported CSV columns. **Download mock CSV** exports a synthetic outflow
+and inflow using the card's settings. **Download mock JSON** provides a Firefly
+configuration with roles in CSV column order. The template uses a signed Amount
+column when available, and uses Debit and Credit roles for split amounts. The
+seeded default account ID is `1`. Confirm the account, roles, rules and webhook
+settings in Firefly III Data Importer before using the configuration.
+
+Paste or choose the exported Firefly JSON in the card. **Check configuration**
+compares the date, header and delimiter settings and reports role differences.
+**Load configuration** applies those CSV settings and keeps the exported JSON,
+provided the column count and External ID position match. To reload column
+headers, connector fields and other CSV options too, use **Load profiles JSON**
+in the advanced editor with the full `IMPORTER_PROFILES_JSON` mapping. Save the
+connector profile and select it under **Accounts & mappings**.
+
+Use **Duplicate profile** to reuse a CSV layout and its Firefly configuration.
+Changing a column field refreshes its generated header and preserves custom
+headers. When you rename a saved importer profile in its card, **Save profile**
+shows the number of affected saved mappings and updates those mappings together
+with the profile. Unsaved mapping edits stay in the form.
+
+Under **Activity & results → Debug log & state export**, copy or download the
+browser action log or a state summary. The summary includes mapping edit types
+and column positions with incomplete or duplicate headers. It excludes
+credentials, account identifiers, balances and pasted JSON. The browser log
+clears at sign-out.
 
 New profiles default to dry run. Dry run does not stage/advance a new cursor,
 write CSVs or deliver transactions. Switch to Live only after inspecting your

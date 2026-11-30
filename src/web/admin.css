@@ -5,10 +5,16 @@
 .help.error{color:#8b2830}
 .section-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 .advanced-json{margin-top:16px}
-.importer-card{background:white}
+.importer-card{background:white;border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0}
+.button-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.importer-result:empty{display:none}
 .importer-card details{margin:14px 0}
 .importer-card summary{font-weight:650;cursor:pointer;margin-bottom:10px}
 .importer-card textarea{min-height:90px}
+.importer-card .scroll{max-height:420px}
 .importer-columns{min-width:680px}
+.importer-columns th{position:sticky;top:0;background:white}
 .importer-columns td input,.importer-columns td select{min-width:100px}
+#import-review-details{white-space:pre-wrap;overflow-wrap:anywhere}
+#banks [data-firefly-picker]{max-width:18rem}
 @media(max-width:700px){.section-heading{flex-direction:column}}

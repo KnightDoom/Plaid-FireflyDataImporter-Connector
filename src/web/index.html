@@ -26,21 +26,22 @@
           <label>Display name<input id="profile-name" required maxlength="120" placeholder="Household finances"></label>
           <label>Delivery mode<select id="profile-mode"><option value="importer">Data Importer · CSV + JSON files</option><option value="direct">Firefly API · direct import</option></select></label>
           <label>Write behavior<select id="profile-dry"><option value="true">Dry run · preview without advancing cursors</option><option value="false">Live · fetch and deliver updates</option></select></label>
-          <label>Firefly URL (direct mode)<input id="profile-url" type="url" placeholder="http://firefly:8080"></label>
+          <label>Firefly URL<input id="profile-url" type="url" placeholder="http://firefly:8080"></label>
           <label>Firefly API token<input id="profile-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved token"></label>
           <label>Import from date (optional)<input id="profile-start" type="date"></label>
         </div>
         <section class="importer-editor" aria-labelledby="importer-editor-title">
           <div class="section-heading"><h3 id="importer-editor-title">Data Importer CSV profiles</h3><button id="add-importer-profile" type="button" class="secondary small">Add importer profile</button></div>
           <ol class="help">
-            <li>Add an importer profile, set the CSV format and columns, then click <strong>Download mock CSV</strong>.</li>
-            <li>Open the mock CSV in Firefly III Data Importer. Match the delimiter and header settings, choose the default asset account if needed, and configure the column roles and duplicate detection. Map the <strong>External ID</strong> column to Firefly’s External ID role, then download the configuration JSON.</li>
-            <li>Load or paste the exported JSON into the same card. Save the connector profile, then select the named importer profile under <strong>Accounts &amp; mappings</strong>.</li>
+            <li>Add an importer profile. All supported CSV columns are selected. Remove any columns you do not need, then download the mock CSV and matching mock JSON.</li>
+            <li>Open both files in Firefly III Data Importer and review the column roles and default asset account. Export the configuration JSON when ready.</li>
+            <li>Choose the exported JSON file or paste it into the same card. Click <strong>Check configuration</strong> to compare it and <strong>Load configuration</strong> to apply it. Save the connector profile, then select it under <strong>Accounts &amp; mappings</strong>.</li>
           </ol>
           <div id="importer-profile-list"></div>
           <details class="advanced-json"><summary>Advanced: load or edit generated importer profiles JSON</summary>
             <label>Importer profiles JSON<textarea id="profile-importers" rows="8" spellcheck="false" placeholder='{"checking":{"csv":{"columns":[...]},"importer_config":{...}}}'>{}</textarea></label>
-            <p class="help">If you already used the environment configuration generator, paste the value of <code>IMPORTER_PROFILES_JSON</code> here to load its profile cards.</p>
+            <p class="help">Paste the <code>IMPORTER_PROFILES_JSON</code> value from the environment configuration generator. Check it against the current cards or load it to replace them.</p>
+            <div class="button-row"><button id="check-importer-profiles" type="button" class="secondary small">Check profiles JSON</button><button id="load-importer-profiles" type="button" class="secondary small">Load profiles JSON</button><button id="discard-importer-edits" type="button" class="secondary small">Discard advanced edits</button></div>
           </details>
         </section>
         <div class="toolbar"><button>Save profile</button><button id="delete-profile" type="button" class="secondary">Delete empty profile</button></div></form>
@@ -54,9 +55,15 @@
         </div><label class="check"><input id="separate-login" type="checkbox"> This is a separate login at an already-linked institution (may create a separate billed Item)</label>
         <div class="toolbar"><button id="prepare-link">Prepare Link</button><button id="open-link" type="button" disabled>Add / renew bank account</button><button id="cancel-link" type="button" class="secondary">Close prepared session</button><button id="retry-link" type="button" class="secondary" hidden>Retry saving Link result</button></div></form>
       </section>
-      <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
+      <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save the profile’s Firefly URL and API token to load asset accounts. You can also enter Firefly account IDs manually.</p><button id="load-firefly-accounts" type="button" class="secondary">Load Firefly accounts</button><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
     </section>
     <section id="view-history" hidden>
+      <details class="panel"><summary>Debug log &amp; state export</summary>
+        <p class="help">Export recent browser actions and a summary of the current editor and service state. Credentials, account identifiers, balances and pasted configuration are excluded.</p>
+        <label>Debug log<textarea id="debug-log" rows="8" readonly spellcheck="false"></textarea></label>
+        <div class="toolbar"><button id="export-debug-state" class="secondary">Export state JSON</button><button id="copy-debug-state" class="secondary">Copy state</button><button id="download-debug-log" class="secondary">Download debug log</button><button id="copy-debug-log" class="secondary">Copy log</button><button id="clear-debug-log" class="secondary">Clear debug log</button></div>
+        <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
+      </details>
       <div class="panel"><h2>Pull runs</h2><p>Item-level fetch status. Account delivery can partially succeed; inspect the account results below. Times are shown in your browser’s timezone.</p><div id="runs" class="scroll"></div></div>
       <div class="panel"><h2>Account delivery results</h2><p>CSV output is exported / awaiting importer confirmation. File creation does not prove that Data Importer completed an import.</p><div id="account-runs" class="scroll"></div></div>
       <div class="panel"><h2>Connections needing reconciliation</h2><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></div>
@@ -79,8 +86,9 @@ docker compose up -d admin webhook worker</pre></details>
       <div class="panel"><h2>Import profiles &amp; Plaid secrets</h2><p>Use an encrypted configuration recovery bundle to import all profiles and their secrets. Existing IDs are never overwritten. Imported connections start paused; review mappings before enabling them. Plaid credentials apply to the selected environment across the service.</p>
         <form id="recovery-import-form"><label>Configuration recovery JSON<textarea id="recovery-input" rows="6" spellcheck="false" required></textarea></label><label>Recovery password<input id="recovery-import-password" type="password" autocomplete="off" required></label><button>Import encrypted configuration</button></form>
       </div>
-      <div class="panel"><h2>Import existing bank configuration</h2><p>Import into a new profile, or an existing profile without changing its destination settings. Existing bank keys cannot be overwritten. Tokens stay encrypted in the database; existing cursors/ledger are retained. Configure the destination in Profiles after import.</p>
-        <form id="import-form"><label>Target profile ID<input id="import-profile" required pattern="[A-Za-z0-9_-]{1,80}"></label><label>Link JSON / encrypted JSON, or legacy configuration object<textarea id="import-document" rows="8" required spellcheck="false"></textarea></label><label>Export password (encrypted JSON only)<input id="import-password" type="password" autocomplete="off"></label><button>Import configuration</button></form>
+      <div class="panel"><h2>Import existing bank configuration</h2><p>Paste a Link export, .env settings, or JSON to preview banks, importer profiles and conflicts. Existing bank keys, cursors and import history are preserved.</p>
+        <form id="import-form"><label>Target profile ID<input id="import-profile" required pattern="[A-Za-z0-9_\-]{1,80}"></label><label>Link JSON, encrypted JSON or .env text<textarea id="import-document" rows="8" required spellcheck="false" autocomplete="off"></textarea></label><label>Export password (encrypted JSON only)<input id="import-password" type="password" autocomplete="off"></label><button>Preview import</button></form>
+        <div id="import-review" hidden><h3>Import preview</h3><pre id="import-review-details"></pre><div id="import-review-banks" class="scroll"></div><div id="import-review-mappings" class="scroll"></div><button id="confirm-import" disabled>Import configuration</button></div>
       </div>
       <div class="panel"><h2>Export selected profile</h2><p>Explicit export includes bank access tokens. Encrypted JSON can be opened by the existing environment configurator. Keep the password separate from the file.</p>
         <form id="export-form"><label>Format<select id="export-format"><option value="encrypted">Password-encrypted JSON</option><option value="plain">Plaintext JSON (sensitive)</option></select></label><label>Export password (12+ characters)<input id="export-password" type="password" autocomplete="new-password"></label><button>Generate export</button></form>

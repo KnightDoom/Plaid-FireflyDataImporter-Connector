@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 import time
+from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -41,17 +44,85 @@ def decrypt_export(document, password):
         raise ValueError("Cannot decrypt export.") from None
 
 
-def import_document(db, data, environment):
+ENV_PROFILE_FIELDS = {"MODE": "mode", "DRY_RUN": "dry_run", "FIREFLY_URL": "firefly_url",
+                      "FIREFLY_TOKEN": "firefly_token", "IMPORT_START_DATE": "import_start_date",
+                      "IMPORTER_PROFILES_JSON": "importer_profiles"}
+ENV_JSON_FIELDS = {"PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON"}
+ENV_FIELDS = ENV_PROFILE_FIELDS.keys() | ENV_JSON_FIELDS | {"PLAID_ENV"}
+
+
+class MigrationError(ValueError):
+    """A migration error with a message suitable for the admin portal."""
+
+
+class MigrationConflict(MigrationError):
+    pass
+
+
+def export_directory(value):
+    root = Path(os.getenv("EXPORT_ROOT", "/exports")).resolve()
+    destination = Path(value).resolve()
+    if not destination.is_relative_to(root) or destination == root:
+        raise MigrationError("CSV destinations must be in a subdirectory of the server’s export root.")
+    return str(destination)
+
+
+def parse_import_source(source):
+    if not isinstance(source, str):
+        return source, False
+    source = source.lstrip("\ufeff").strip()
+    if source.startswith("{"):
+        document = json.loads(source)
+        if "format" not in document and "items" in document:
+            document = {"PLAID_ITEMS_JSON": document}
+        if document and all(isinstance(value, dict) and "csv" in value for value in document.values()):
+            document = {"IMPORTER_PROFILES_JSON": document}
+        return document, "IMPORTER_PROFILES_JSON" in document
+
+    document = {}
+    for line in source.splitlines():
+        match = re.fullmatch(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*", line)
+        if not match or match[1] not in ENV_FIELDS:
+            continue
+        name, value = match.groups()
+        if value.startswith(("'", '"')):
+            end = value.rfind(value[0])
+            if end == 0 or not re.fullmatch(r"\s*(?:#.*)?", value[end + 1:]):
+                raise MigrationError(f"Invalid quoting for {name}.")
+            value = value[1:end] if value[0] == "'" else json.loads(value[:end + 1])
+        elif name not in ENV_JSON_FIELDS:
+            value = re.split(r"\s+#", value, maxsplit=1)[0]
+        if name in ENV_JSON_FIELDS and isinstance(value, str):
+            raw = value.strip()
+            value, end = json.JSONDecoder().raw_decode(raw)
+            if not re.fullmatch(r"\s*(?:#.*)?", raw[end:]):
+                raise MigrationError(f"Unexpected text after {name}.")
+        document[name] = value
+    if not document:
+        raise MigrationError("Use a Link export or paste supported .env settings or JSON.")
+    return document, True
+
+
+def import_document(db, data, environment, *, preview=False):
     from service_api import validate_profile, validate_mapping
     profile_id = identifier(data.get("profile", "default"))
-    document = data.get("document", {})
-    if isinstance(document, str):
-        document = json.loads(document)
+    document, guided = parse_import_source(data.get("document", {}))
+    if not isinstance(document, dict):
+        raise ValueError("Expected a configuration object.")
+    guided = guided or bool(ENV_PROFILE_FIELDS.keys() & document.keys()) or "IMPORTER_DESTINATIONS_JSON" in document
     document = decrypt_export(document, data.get("password", ""))
-    config = data.get("config", {})
+    config = dict(data.get("config", {}))
+    if guided:
+        config.update({field: document[key] for key, field in ENV_PROFILE_FIELDS.items() if key in document})
+        if isinstance(config.get("importer_profiles"), str):
+            config["importer_profiles"] = json.loads(config["importer_profiles"])
+        if isinstance(config.get("dry_run"), str):
+            if config["dry_run"].lower() not in {"true", "false"}:
+                raise ValueError("DRY_RUN must be true or false.")
+            config["dry_run"] = config["dry_run"].lower() == "true"
     validate_profile(config)
-    if "PLAID_ITEMS_JSON" in document:
-        items = document["PLAID_ITEMS_JSON"]
+    if "PLAID_ITEMS_JSON" in document or guided:
+        items = document.get("PLAID_ITEMS_JSON", {"items": []})
         if isinstance(items, str):
             items = json.loads(items)
         items = items["items"]
@@ -60,18 +131,33 @@ def import_document(db, data, environment):
         if document.get("format") != "plaid-firefly-link" or document.get("version") != 1:
             raise ValueError("Use a Link export or an object containing PLAID_ITEMS_JSON.")
         items, env = document.get("items", []), document.get("environment")
-    if env != environment or not isinstance(items, list) or not items:
-        raise ValueError("Environment mismatch or empty export.")
-    prepared, seen = [], set()
+    if env != environment:
+        raise MigrationError("The configuration targets a different Plaid environment.")
+    destinations = document.get("IMPORTER_DESTINATIONS_JSON", {})
+    if isinstance(destinations, str):
+        destinations = json.loads(destinations)
+    if not isinstance(destinations, dict) or not isinstance(items, list) or not (items or guided and (config or destinations)):
+        raise MigrationError("No banks, destinations or profile settings found.")
+    destinations = {identifier(key): export_directory(value) for key, value in destinations.items()}
+    prepared, seen, item_ids = [], set(), set()
     for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Expected each bank to be a JSON object.")
         key = identifier(item["key"])
         if key in seen or not isinstance(item.get("access_token"), str) or not item["access_token"]:
             raise ValueError("Duplicate key or missing token.")
+        item_id = item.get("item_id")
+        if item_id and (not isinstance(item_id, str) or item_id in item_ids):
+            raise ValueError("Duplicate or invalid Item ID.")
+        if item_id:
+            item_ids.add(item_id)
         seen.add(key)
         metadata = item.get("accounts_metadata", [])
         mappings = item.get("accounts", {})
-        if not isinstance(metadata, list) or not isinstance(mappings, dict):
+        if (not isinstance(metadata, list) or any(not isinstance(account, dict) for account in metadata) or
+                not isinstance(mappings, dict) or any(not isinstance(mapping, dict) for mapping in mappings.values())):
             raise ValueError("Invalid accounts.")
+        metadata = metadata.copy()
         # Legacy worker configuration has no metadata or item_id. Worker fetches
         # metadata/health, and can resolve the real Item ID before webhook setup.
         known_ids = {a["account_id"] for a in metadata}
@@ -80,29 +166,73 @@ def import_document(db, data, environment):
                 metadata.append({"account_id": account_id, "name": account_id, "balances": {"iso_currency_code": mapping.get("currency")}})
         valid_mappings = {k: v for k, v in mappings.items() if v.get("firefly_account_id")}
         connection_config = {"accounts": valid_mappings, "ignore_accounts": item.get("ignore_accounts", [])}
-        destinations = document.get("IMPORTER_DESTINATIONS_JSON", {})
-        if isinstance(destinations, str):
-            destinations = json.loads(destinations)
-        destination = item.get("destination") or destinations.get(key)
+        destination = export_directory(item["destination"]) if item.get("destination") else destinations.get(key)
         if destination:
-            from pathlib import Path
-            import os
-            root = Path(os.getenv("EXPORT_ROOT", "/exports")).resolve()
-            resolved = Path(destination).resolve()
-            if not resolved.is_relative_to(root) or resolved == root:
-                raise ValueError("Migrated export directories must be beneath EXPORT_ROOT.")
-            connection_config["destination"] = str(resolved)
+            connection_config["destination"] = destination
         for account_id in connection_config["ignore_accounts"]:
             if account_id not in {a["account_id"] for a in metadata}:
                 metadata.append({"account_id": account_id})
         validate_mapping(connection_config, metadata)
         prepared.append((key, item, metadata, connection_config))
-    with db.connect(True) as conn:
-        existing = conn.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone()
-        if existing and config:
-            raise ValueError("Import into a new profile or omit config to retain its settings.")
+    with db.connect(not preview) as conn:
+        if preview:
+            conn.execute("BEGIN")
+        existing = conn.execute("SELECT config FROM profiles WHERE id=?", (profile_id,)).fetchone()
+        conflicts = []
+        merged_config = config
+        if existing:
+            previous = db.decrypt(existing["config"])
+            merged_config = previous
+            if guided:
+                current_importers = previous.get("importer_profiles", {})
+                imported_profiles = config.get("importer_profiles", {})
+                conflicts.extend(f"Importer profile already exists with different settings: {name}."
+                                 for name in imported_profiles.keys() & current_importers.keys()
+                                 if imported_profiles[name] != current_importers[name])
+                for key in sorted(config.keys() - {"importer_profiles"}):
+                    if (config[key] or isinstance(config[key], bool)) and key in previous and previous[key] not in (None, "") and previous[key] != config[key]:
+                        conflicts.append(f"The destination profile already has a different {key} setting.")
+                merged_config = {**previous, **{key: value for key, value in config.items() if value != ""},
+                                 "importer_profiles": {**current_importers, **imported_profiles}}
+            elif config:
+                conflicts.append("Import into a new profile or omit config to retain its settings.")
+        for key, item, _, _ in prepared:
+            if conn.execute("SELECT 1 FROM connections WHERE key=?", (key,)).fetchone():
+                conflicts.append(f"Bank key already exists: {key}.")
+            elif item.get("item_id") and conn.execute("SELECT 1 FROM connections WHERE environment=? AND item_id=?", (env, item["item_id"])).fetchone():
+                conflicts.append(f"Bank {key} already has connection history in this environment.")
+        destination_updates = {}
+        for key in destinations.keys() - seen:
+            row = conn.execute("SELECT config FROM connections WHERE key=? AND profile=? AND environment=? AND status!='disconnected'", (key, profile_id, env)).fetchone()
+            if not row:
+                conflicts.append(f"CSV destination has no matching bank in this profile: {key}.")
+            elif conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
+                conflicts.append(f"Wait for the running job before changing the CSV destination for {key}.")
+            else:
+                destination_updates[key] = {**db.decrypt(row["config"]), "destination": destinations[key]}
+        banks = [(key, bank) for key, _, _, bank in prepared] + list(destination_updates.items())
+        used_profiles = {mapping["importer_profile"] for _, bank in banks for mapping in bank.get("accounts", {}).values() if mapping.get("importer_profile")}
+        missing = used_profiles - merged_config.get("importer_profiles", {}).keys()
+        if preview:
+            return {"profile": profile_id, "new_profile": not existing, "environment": env,
+                    "importer_profiles": sorted(config.get("importer_profiles", {})), "conflicts": conflicts,
+                    "mode": merged_config.get("mode", "importer"), "dry_run": merged_config.get("dry_run", True),
+                    "warnings": [f"Configure the importer profile {name} before delivering CSVs." for name in sorted(missing)],
+                    "banks": [{"key": key, "mappings": len(bank.get("accounts", {})), "ignored": len(bank.get("ignore_accounts", [])),
+                               "account_mappings": [{"account": account, "firefly_account_id": mapping["firefly_account_id"],
+                                                     "currency": mapping["currency"], "importer_profile": mapping.get("importer_profile", "")}
+                                                    for account, mapping in bank.get("accounts", {}).items()],
+                               "destination": bank.get("destination", "Default export directory"),
+                               "action": "Update destination" if key in destination_updates else "Import bank"}
+                              for key, bank in banks]}
+        if conflicts:
+            raise MigrationConflict(conflicts[0])
         if not existing:
-            conn.execute("INSERT INTO profiles VALUES (?,?,?)", (profile_id, str(data.get("name", profile_id))[:120], db.encrypt(config)))
+            conn.execute("INSERT INTO profiles VALUES (?,?,?)", (profile_id, str(data.get("name", profile_id))[:120], db.encrypt(merged_config)))
+        elif guided and config:
+            conn.execute("UPDATE profiles SET config=? WHERE id=?", (db.encrypt(merged_config), profile_id))
+        for key, bank_config in destination_updates.items():
+            conn.execute("UPDATE connections SET config=? WHERE key=?", (db.encrypt(bank_config), key))
         for key, item, metadata, connection_config in prepared:
             # Fail atomically if any key exists; no silent overwrite of ownership,
             # cursor or active jobs. Existing ledger/cursors are never deleted.

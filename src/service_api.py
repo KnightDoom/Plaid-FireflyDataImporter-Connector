@@ -18,7 +18,8 @@ import requests
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from werkzeug.security import check_password_hash
 
-from plaid_firefly import SyncError, check_importer_profile, render_mock_importer_csv
+from plaid_firefly import Firefly, SyncError, check_importer_profile, render_mock_importer_csv
+from service_migrate import MigrationConflict, MigrationError
 from service_store import Database, identifier, setting, token_digest
 
 HOSTS = {"sandbox": "https://sandbox.plaid.com", "production": "https://production.plaid.com"}
@@ -181,6 +182,8 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             return jsonify(error=error.name), error.code
         if isinstance(error, PlaidFailure):
             return jsonify(error=error.code, request_id=error.request_id), 502
+        if isinstance(error, MigrationError):
+            return jsonify(error=str(error)), 409 if isinstance(error, MigrationConflict) else 400
         if isinstance(error, (ValueError, KeyError, TypeError)):
             return jsonify(error="Invalid input. Check IDs, mappings, importer profile and server configuration."), 400
         if isinstance(error, sqlite3.IntegrityError):
@@ -264,6 +267,14 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def state():
         return jsonify(db.snapshot())
 
+    @app.post("/api/importer-profiles/check")
+    def check_importer_profiles():
+        try:
+            validate_profile({"importer_profiles": body().get("profiles")})
+        except (SyncError, ValueError) as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(ok=True)
+
     @app.post("/api/importer-profiles/mock-csv")
     def mock_importer_csv():
         config = body().get("csv")
@@ -285,15 +296,46 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             validate_profile(config)
         except SyncError as error:
             return jsonify(error=str(error)), 400
-        if not config.get("firefly_token"):
-            try:
-                config["firefly_token"] = db.profile(profile_id)["config"].get("firefly_token", "")
-            except ValueError:
-                pass
-        with db.connect() as conn:
+        renames = data.get("importer_renames", {})
+        if not isinstance(renames, dict):
+            raise ValueError("Invalid importer profile renames.")
+        with db.connect(True) as conn:
+            row = conn.execute("SELECT config FROM profiles WHERE id=?", (profile_id,)).fetchone()
+            previous = db.decrypt(row["config"]) if row else {}
+            if row and not config.get("firefly_token"):
+                config["firefly_token"] = previous.get("firefly_token", "")
+            if renames:
+                old_names = previous.get("importer_profiles", {})
+                new_names = config.get("importer_profiles", {})
+                if any(old not in old_names or identifier(new) not in new_names for old, new in renames.items()) or len(set(renames.values())) != len(renames):
+                    return jsonify(error="The importer profiles changed. Refresh before renaming them."), 409
+                updated_banks = []
+                for bank in conn.execute("SELECT key,config FROM connections WHERE profile=? AND status!='disconnected'", (profile_id,)):
+                    bank_config = db.decrypt(bank["config"])
+                    affected = [mapping for mapping in bank_config.get("accounts", {}).values() if mapping.get("importer_profile") in renames]
+                    if not affected:
+                        continue
+                    if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (bank["key"],)).fetchone():
+                        return jsonify(error="Wait for the running bank job before renaming its importer profile."), 409
+                    for mapping in affected:
+                        mapping["importer_profile"] = renames[mapping["importer_profile"]]
+                    updated_banks.append((db.encrypt(bank_config), bank["key"]))
+                conn.executemany("UPDATE connections SET config=? WHERE key=?", updated_banks)
             conn.execute("INSERT INTO profiles VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,config=excluded.config", (profile_id, name, db.encrypt(config)))
         db.audit("save_profile", profile_id)
         return jsonify(ok=True)
+
+    @app.post("/api/profiles/<profile_id>/firefly-accounts")
+    def firefly_accounts(profile_id):
+        config = db.profile(identifier(profile_id))["config"]
+        if not config.get("firefly_url") or not config.get("firefly_token"):
+            return jsonify(error="Save a Firefly URL and API token in this profile first."), 400
+        try:
+            with requests.Session() as session:
+                accounts = Firefly(session, config["firefly_url"], config["firefly_token"]).asset_accounts()
+        except SyncError as error:
+            return jsonify(error=str(error)), 502
+        return jsonify(accounts=accounts)
 
     @app.post("/api/profiles/<profile_id>/delete")
     def delete_profile(profile_id):
@@ -515,6 +557,11 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         result = import_document(db, data, client.environment)
         db.audit("import_configuration", str(result))
         return jsonify(imported=result)
+
+    @app.post("/api/import/preview")
+    def preview_import_configuration():
+        from service_migrate import import_document
+        return jsonify(import_document(db, body(), client.environment, preview=True))
 
     @app.post("/api/reconciliation")
     def reconcile():

@@ -232,6 +232,29 @@ class Firefly:
         self.url = base_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
+    def asset_accounts(self) -> list[dict[str, str]]:
+        accounts = []
+        for page in range(1, 51):
+            try:
+                response = self.session.get(f"{self.url}/api/v1/accounts", headers=self.headers,
+                                            params={"type": "asset", "page": page, "limit": 100},
+                                            timeout=10, allow_redirects=False)
+            except requests.RequestException as exc:
+                raise SyncError("Could not reach Firefly to load asset accounts.") from exc
+            if response.status_code != 200:
+                raise SyncError(f"Firefly account lookup failed with HTTP {response.status_code}.")
+            try:
+                payload = response.json()
+                for entry in payload["data"]:
+                    attributes = entry["attributes"]
+                    accounts.append({"id": str(int(entry["id"])), "name": str(attributes["name"]),
+                                     "currency": str(attributes.get("currency_code") or "")})
+                if page >= int(payload.get("meta", {}).get("pagination", {}).get("total_pages", 1)):
+                    return accounts
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                raise SyncError("Firefly returned an invalid asset-account list.") from exc
+        raise SyncError("Firefly returned too many asset-account pages. Enter the account ID manually.")
+
     def find(self, ext_id: str) -> str | None:
         # This Firefly search operator is supported: external_id:"..."
         try:

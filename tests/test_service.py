@@ -336,6 +336,48 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(InvalidToken):
             Database(other.path, Fernet.generate_key().decode())
 
+    def test_env_import_preview_redacts_credentials_and_rechecks_conflicts(self):
+        export_root = self.root / "exports"
+        destination = export_root / "migration"
+        items = {"items": [{"key": "env-bank", "access_token": "synthetic-env-token", "accounts": {
+            "account-1": {"firefly_account_id": 9, "currency": "USD", "importer_profile": "standard"}}}]}
+        source = "\n".join(("PLAID_ENV=sandbox", "DRY_RUN=true", "PLAID_SECRET=not-imported-secret",
+                            "FIREFLY_TOKEN='synthetic-quoted-token'", f"PLAID_ITEMS_JSON={json.dumps(items)} # bank mappings",
+                            f"IMPORTER_DESTINATIONS_JSON={json.dumps({'env-bank': str(destination)})}",
+                            f"IMPORTER_PROFILES_JSON={json.dumps(json.dumps(IMPORTER))}"))
+        request = {"profile": "env-person", "document": source}
+        with patch.dict(os.environ, {"EXPORT_ROOT": str(export_root)}):
+            result = self.post("/api/import/preview", request)
+            self.assertEqual(result.status_code, 200, result.json)
+            self.assertEqual(result.json["importer_profiles"], ["standard"])
+            self.assertEqual(result.json["banks"], [{"key": "env-bank", "mappings": 1, "ignored": 0,
+                                                     "account_mappings": [{"account": "account-1", "firefly_account_id": 9,
+                                                                           "currency": "USD", "importer_profile": "standard"}],
+                                                     "destination": str(destination.resolve()), "action": "Import bank"}])
+            self.assertNotIn("synthetic-", result.get_data(as_text=True))
+            self.assertNotIn("not-imported-secret", result.get_data(as_text=True))
+            self.assertEqual(self.db.snapshot()["connections"], [])
+            self.assertEqual(self.post("/api/import", request).json, {"imported": 1})
+            self.assertEqual(self.post("/api/import/preview", request).json["conflicts"], ["Bank key already exists: env-bank."])
+            self.assertEqual(self.post("/api/import", request).status_code, 409)
+            update = {"profile": "env-person", "document": f"IMPORTER_DESTINATIONS_JSON={json.dumps({'env-bank': str(export_root / 'new')})}"}
+            self.assertEqual(self.post("/api/import/preview", update).json["banks"][0]["action"], "Update destination")
+            self.assertEqual(self.post("/api/import", update).status_code, 200)
+            self.assertEqual(self.db.connection("env-bank")["config"]["destination"], str((export_root / "new").resolve()))
+        self.assertEqual(self.db.profile("env-person")["config"]["importer_profiles"], IMPORTER)
+        self.assertEqual(self.db.profile("env-person")["config"]["firefly_token"], "synthetic-quoted-token")
+        self.assertEqual(self.plaid.calls, [])
+
+    def test_importer_rename_waits_for_running_bank_job(self):
+        self.setup_bank()
+        self.assertIsNotNone(self.db.claim())
+        response = self.post("/api/profiles", {"id": "person-one", "importer_renames": {"standard": "renamed"},
+                             "config": {"importer_profiles": {"renamed": IMPORTER["standard"]}}})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("running bank job", response.json["error"])
+        self.assertEqual(self.db.profile("person-one")["config"]["importer_profiles"], IMPORTER)
+        self.assertEqual(self.db.connection("bank-one")["config"]["accounts"]["checking"]["importer_profile"], "standard")
+
     def test_second_persona_partial_account_configuration(self):
         self.setup_bank()
         # A second profile has USD savings plus an ignored card, different from
