@@ -133,6 +133,26 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(outsider.post("/api/login", json={"password": PASSWORD}, base_url=BASE, headers={"Origin": BASE}).status_code, 429)
         self.assertEqual(outsider.post("/api/login", json={}, base_url=BASE, headers={"Origin": "https://evil.example"}).status_code, 403)
 
+    def test_mock_csv_without_exported_configuration(self):
+        url = "/api/importer-profiles/mock-csv"
+        csv = {"columns": [*IMPORTER["standard"]["csv"]["columns"],
+                          {"header": "Label", "field": "constant", "value": "Café"}],
+               "date_format": "%d/%m/%Y", "amount_sign": "outflow_positive", "include_header": False,
+               "delimiter": ";", "decimal_separator": ",", "thousands_separator": ".",
+               "encoding": "cp1252", "line_ending": "lf"}
+        request = {"csv": csv}
+        self.assertEqual(self.admin.post(url, json=request, base_url=BASE, headers={"Origin": BASE}).status_code, 403)
+        response = self.post(url, request)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.mimetype, "text/csv")
+        self.assertEqual(response.data.decode("cp1252"),
+                         "15/01/2026;1.234,56;plaid:mock:transaction-1;Café\n"
+                         "15/01/2026;-5.678,90;plaid:mock:transaction-2;Café\n")
+        response = self.post(url, {"csv": {**csv, "columns": csv["columns"][:2]}})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("external_id", response.json["error"])
+        self.assertEqual(self.plaid.calls, [])
+
     def test_link_exchange_update_and_token_boundaries(self):
         session_id = self.setup_bank()
         snapshot = self.admin.get("/api/state", base_url=BASE).get_data(as_text=True)

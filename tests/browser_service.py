@@ -63,7 +63,30 @@ def main():
                 page.locator("#profile-id").fill("person-one")
                 page.locator("#profile-name").fill("Browser test profile")
                 page.locator("#profile-dry").select_option("false")
+                advanced = page.locator(".advanced-json summary")
+                advanced.click()
                 page.locator("#profile-importers").fill(json.dumps(IMPORTER))
+                advanced.click()
+                expect(page.locator(".importer-card [data-importer-name]")).to_have_value("standard")
+                page.locator(".importer-card").get_by_role("button", name="Remove profile").click()
+                page.get_by_role("button", name="Add importer profile").click()
+                card = page.locator(".importer-card").first
+                card.locator("[data-importer-name]").fill("standard")
+                card.locator("[data-encoding]").select_option("utf-8-sig")
+                page.get_by_role("button", name="Add importer profile").click()
+                page.locator(".importer-card").last.get_by_role("button", name="Remove profile").click()
+                expect(card.locator("[data-encoding]")).to_have_value("utf-8-sig")
+                with page.expect_download() as mock_download:
+                    card.get_by_role("button", name="Download mock CSV").click()
+                assert mock_download.value.suggested_filename == "mock-standard.csv"
+                mock_bytes = Path(mock_download.value.path()).read_bytes()
+                assert mock_bytes.startswith(b"\xef\xbb\xbfDate,Description,Amount,External ID\r\n")
+                assert b"-1234.56,plaid:mock:transaction-1\r\n" in mock_bytes
+                card.locator("[data-importer-file]").set_input_files({
+                    "name": "configuration.json", "mimeType": "application/json",
+                    "buffer": json.dumps(IMPORTER["standard"]["importer_config"]).encode(),
+                })
+                expect(page.locator("#status")).to_contain_text("Data Importer configuration loaded")
                 page.get_by_role("button", name="Save profile", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("Profile saved")
                 page.locator("#bank-key").fill("bank-one")
@@ -143,6 +166,7 @@ def main():
                 expect(page.locator("#login-panel")).to_be_visible()
                 assert page.locator("#banks").inner_text() == ""
                 assert page.locator("#profile-importers").input_value() == ""
+                assert page.locator(".importer-card").count() == 0
                 assert not errors, errors
                 browser.close()
             raw, token = plaid.signed({"item_id":"item-one","webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE"})

@@ -15,10 +15,10 @@ from urllib.parse import urlsplit
 
 import jwt
 import requests
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from werkzeug.security import check_password_hash
 
-from plaid_firefly import check_importer_profile
+from plaid_firefly import SyncError, check_importer_profile, render_mock_importer_csv
 from service_store import Database, identifier, setting, token_digest
 
 HOSTS = {"sandbox": "https://sandbox.plaid.com", "production": "https://production.plaid.com"}
@@ -264,13 +264,27 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def state():
         return jsonify(db.snapshot())
 
+    @app.post("/api/importer-profiles/mock-csv")
+    def mock_importer_csv():
+        config = body().get("csv")
+        try:
+            csv = render_mock_importer_csv(config)
+        except SyncError as error:
+            return jsonify(error=str(error)), 400
+        except ValueError:
+            return jsonify(error="Invalid CSV date format or delimiter."), 400
+        return Response(csv, content_type="text/csv")
+
     @app.post("/api/profiles")
     def save_profile():
         data = body()
         profile_id = identifier(data["id"])
         name = str(data.get("name", profile_id)).strip()[:120]
         config = data.get("config", {})
-        validate_profile(config)
+        try:
+            validate_profile(config)
+        except SyncError as error:
+            return jsonify(error=str(error)), 400
         if not config.get("firefly_token"):
             try:
                 config["firefly_token"] = db.profile(profile_id)["config"].get("firefly_token", "")

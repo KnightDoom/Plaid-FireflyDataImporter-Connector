@@ -1,9 +1,12 @@
 """The maintenance menu selects one-shot roles without changing Compose services."""
 import argparse
+import io
 import os
+import runpy
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import connector_service
 from portalocker.exceptions import LockException
 from service_locking import service_lock
+from service_store import setting
 
 
 class ConsoleTests(unittest.TestCase):
@@ -38,6 +42,36 @@ class ConsoleTests(unittest.TestCase):
             with patch.dict(os.environ, {"STATE_DB": state}), service_lock(state):
                 with self.assertRaises(LockException):
                     connector_service.perform(argparse.Namespace(role="legacy"))
+
+    def test_console_uses_safe_hint_for_unexpected_errors(self):
+        output = io.StringIO()
+        credential = "mock-unlabelled-credential"
+        answers = ["2", "/config/backups/state.sqlite", "q"]
+        with patch("builtins.input", side_effect=answers), redirect_stdout(output), patch.object(
+                connector_service, "perform", side_effect=PermissionError(f"Cannot open {credential}")):
+            connector_service.console()
+        self.assertIn("Action failed. Permission denied.", output.getvalue())
+        self.assertNotIn(credential, output.getvalue())
+
+    def test_startup_does_not_print_exception_detail_from_secret_file(self):
+        output = io.StringIO()
+        credential = "mock-file-credential"
+        script = connector_service.__file__
+
+        def reject_key():
+            raise ValueError(f"Could not load {setting('CONNECTOR_KEY')}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            secret_file = Path(directory) / "key"
+            secret_file.write_text(credential, encoding="utf-8")
+            settings = {"STATE_DB": str(Path(directory) / "state.sqlite"), "CONNECTOR_KEY_FILE": str(secret_file)}
+            with patch.dict(os.environ, settings), patch.object(sys, "argv", [script, "admin"]), redirect_stderr(output), patch(
+                    "service_store.Database", side_effect=reject_key):
+                with self.assertRaises(SystemExit) as exit_error:
+                    runpy.run_path(script, run_name="__main__")
+        self.assertEqual(exit_error.exception.code, 1)
+        self.assertIn("Service could not start/complete. Invalid configuration or input.", output.getvalue())
+        self.assertNotIn(credential, output.getvalue())
 
 
 if __name__ == "__main__":

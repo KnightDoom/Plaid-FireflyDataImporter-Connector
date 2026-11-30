@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -13,16 +14,39 @@ from werkzeug.security import generate_password_hash
 from portalocker.exceptions import LockException
 
 
+class CommandError(ValueError):
+    """An operator-facing error raised in this module with a fixed message."""
+
+
+def safe_error_detail(error):
+    if type(error) is CommandError:
+        return str(error)
+    # Filesystem, configuration and provider errors can contain raw inputs.
+    if isinstance(error, FileNotFoundError):
+        return "A required file or directory was not found. Check the configured paths."
+    if isinstance(error, FileExistsError):
+        return "The output file already exists. Choose a new path."
+    if isinstance(error, PermissionError):
+        return "Permission denied. Check access to the configured files and directories."
+    if isinstance(error, json.JSONDecodeError):
+        return "Invalid JSON. Check the input file or JSON environment settings."
+    if isinstance(error, sqlite3.Error):
+        return "SQLite operation failed. Check the database path, permissions and integrity."
+    if isinstance(error, ValueError):
+        return "Invalid configuration or input. Check the supplied settings and files."
+    return "Check the configuration, input files and database permissions."
+
+
 def initialize(directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     password = getpass.getpass("Choose the admin password (at least 12 characters): ")
     if len(password) < 12 or password != getpass.getpass("Confirm password: "):
-        raise ValueError("Passwords must match and have at least 12 characters.")
+        raise CommandError("Passwords must match and have at least 12 characters.")
     files = {"connector_key": Fernet.generate_key(), "admin_password_hash": generate_password_hash(password).encode()}
     for name in files:
         if (directory / name).exists():
-            raise ValueError("Secret files already exist; refusing to overwrite.")
+            raise CommandError("Secret files already exist. Choose a new directory.")
     for name, content in files.items():
         fd = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
@@ -79,9 +103,8 @@ def console():
             perform(args)
         except LockException:
             print("Database is in use. Stop all running roles before an offline action.")
-        except Exception:
-            # An exception may contain a secret or provider response.
-            print("Action failed. Verify configuration, input file and database permissions.")
+        except Exception as error:
+            print(f"Action failed. {safe_error_detail(error)}")
 
 
 def main():
@@ -115,7 +138,7 @@ def perform(args):
     from service_store import setting
     if args.role == "restore":
         if not args.input or not args.confirm_restore:
-            raise ValueError("Stop all service roles and supply --input plus --confirm-restore.")
+            raise CommandError("Stop all service roles and supply --input plus --confirm-restore.")
         with Path(args.input).open("rb") as handle:
             is_sqlite = handle.read(16) == b"SQLite format 3\x00"
         password = None if is_sqlite else getpass.getpass("Recovery bundle password: ")
@@ -147,26 +170,26 @@ def run_role(args):
     elif args.role == "backup":
         from service_backup import sqlite_snapshot
         if not args.output:
-            raise ValueError("Specify --output to a protected backup path outside the public web root.")
+            raise CommandError("Specify --output to a protected backup path outside the public web root.")
         path = Path(args.output)
         if path.exists():
-            raise ValueError("Backup target exists; refusing to overwrite.")
+            raise CommandError("Backup target already exists. Choose a new output path.")
         sqlite_snapshot(database, path)
         print("Database backup completed. Back up the encryption key separately.")
     elif args.role == "export-recovery":
         from service_backup import export_bundle, private_file
         if not args.output:
-            raise ValueError("Specify --output for the encrypted recovery JSON.")
+            raise CommandError("Specify --output for the encrypted recovery JSON.")
         password = getpass.getpass("Recovery password (12+ characters): ")
         if password != getpass.getpass("Confirm recovery password: "):
-            raise ValueError("Passwords do not match.")
+            raise CommandError("Passwords do not match.")
         document = export_bundle(database, os.getenv("PLAID_ENV", "sandbox"), password, args.kind)
         private_file(args.output).write_text(json.dumps(document), encoding="utf-8")
         print("Encrypted recovery bundle exported. Protect its password separately.")
     elif args.role == "import-recovery":
         from service_backup import import_bundle
         if not args.input:
-            raise ValueError("Specify --input for the configuration recovery JSON.")
+            raise CommandError("Specify --input for the configuration recovery JSON.")
         document = json.loads(Path(args.input).read_text(encoding="utf-8"))
         password = getpass.getpass("Recovery password: ")
         result = import_bundle(database, document, password, os.getenv("PLAID_ENV", "sandbox"))
@@ -188,6 +211,6 @@ if __name__ == "__main__":
         main()
     except LockException:
         raise SystemExit("Database is in use. Stop service roles and legacy workers before an offline restore.") from None
-    except Exception:
-        # Exception strings can contain secret values; fail closed without dumping.
-        raise SystemExit("Service could not start/complete. Verify configuration, secrets and database permissions; no credentials were logged.") from None
+    except Exception as error:
+        print(f"Service could not start/complete. {safe_error_detail(error)}", file=sys.stderr)
+        raise SystemExit(1) from None

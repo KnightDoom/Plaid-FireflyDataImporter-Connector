@@ -297,13 +297,16 @@ def check_importer_profile(profile: dict[str, Any]) -> None:
             not isinstance(profile.get("importer_config"), dict) or
             not profile["importer_config"]):
         raise SyncError("Each importer profile needs a full exported importer_config JSON")
-    config = profile.get("csv")
+    check_csv_settings(profile.get("csv"))
+
+
+def check_csv_settings(config: dict[str, Any]) -> None:
     if not isinstance(config, dict):
         raise SyncError("Each importer profile must contain csv settings")
     columns = config.get("columns")
     if not isinstance(columns, list) or not columns:
         raise SyncError("Each CSV profile needs a nonempty ordered columns array")
-    if any(not isinstance(col, dict) or col.get("field") not in CSV_FIELDS or
+    if any(not isinstance(col, dict) or not isinstance(col.get("field"), str) or col["field"] not in CSV_FIELDS or
            not isinstance(col.get("header"), str) or not col["header"] for col in columns):
         raise SyncError("CSV columns must have a nonempty header and an allowed field")
     if sum(col["field"] == "external_id" for col in columns) != 1:
@@ -387,7 +390,26 @@ def csv_cell(field: dict[str, str], tx: dict[str, Any], account: dict[str, Any],
 def render_importer_csv(rows: list[dict[str, Any]], account: dict[str, Any],
                         profile: dict[str, Any]) -> bytes:
     check_importer_profile(profile)
-    config = profile["csv"]
+    return render_csv(rows, account, profile["csv"])
+
+
+def render_mock_importer_csv(config: dict[str, Any]) -> bytes:
+    check_csv_settings(config)
+    rows = [
+        {"date": "2026-01-15", "authorized_date": "2026-01-14", "amount": amount,
+         "name": description, "merchant_name": description, "original_description": description,
+         "transaction_id": f"mock-transaction-{index}", "_external_id": f"plaid:mock:transaction-{index}",
+         "account_id": "mock-account", "iso_currency_code": "CAD", "payment_channel": channel,
+         "check_number": check_number}
+        for index, (amount, description, channel, check_number) in enumerate([
+            ("1234.56", "Example purchase", "in store", "1234"),
+            ("-5678.90", "Example deposit", "other", ""),
+        ], start=1)
+    ]
+    return render_csv(rows, {"name": "Mock Checking"}, config)
+
+
+def render_csv(rows: list[dict[str, Any]], account: dict[str, Any], config: dict[str, Any]) -> bytes:
     csv_buffer = io.StringIO(newline="")
     writer = csv.writer(csv_buffer, delimiter=config.get("delimiter", ","),
                         lineterminator="\r\n" if config.get("line_ending", "crlf") == "crlf" else "\n")

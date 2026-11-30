@@ -30,8 +30,19 @@
           <label>Firefly API token<input id="profile-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved token"></label>
           <label>Import from date (optional)<input id="profile-start" type="date"></label>
         </div>
-        <label>Importer profiles JSON<textarea id="profile-importers" rows="8" spellcheck="false" placeholder='{"checking":{"csv":{"columns":[...]},"importer_config":{...}}}'>{}</textarea></label>
-        <p class="help">Paste IMPORTER_PROFILES_JSON from the existing configuration generator, including your complete exported Data Importer configuration. Each mapped account selects one of these named profiles. Files are written under /exports/&lt;bank-key&gt;/.</p>
+        <section class="importer-editor" aria-labelledby="importer-editor-title">
+          <div class="section-heading"><h3 id="importer-editor-title">Data Importer CSV profiles</h3><button id="add-importer-profile" type="button" class="secondary small">Add importer profile</button></div>
+          <ol class="help">
+            <li>Add an importer profile, set the CSV format and columns, then click <strong>Download mock CSV</strong>.</li>
+            <li>Open the mock CSV in Firefly III Data Importer. Match the delimiter and header settings, choose the default asset account if needed, and configure the column roles and duplicate detection. Map the <strong>External ID</strong> column to Firefly’s External ID role, then download the configuration JSON.</li>
+            <li>Load or paste the exported JSON into the same card. Save the connector profile, then select the named importer profile under <strong>Accounts &amp; mappings</strong>.</li>
+          </ol>
+          <div id="importer-profile-list"></div>
+          <details class="advanced-json"><summary>Advanced: load or edit generated importer profiles JSON</summary>
+            <label>Importer profiles JSON<textarea id="profile-importers" rows="8" spellcheck="false" placeholder='{"checking":{"csv":{"columns":[...]},"importer_config":{...}}}'>{}</textarea></label>
+            <p class="help">If you already used the environment configuration generator, paste the value of <code>IMPORTER_PROFILES_JSON</code> here to load its profile cards.</p>
+          </details>
+        </section>
         <div class="toolbar"><button>Save profile</button><button id="delete-profile" type="button" class="secondary">Delete empty profile</button></div></form>
       </details>
       <section class="panel"><h2>Add or renew a bank</h2><p>Your bank sign-in happens in Plaid Link or the bank website. The account holder must authorize access. Transactions and cached balances are requested; Production connections may incur Plaid charges.</p>

@@ -4,10 +4,24 @@ const escape = value => String(value == null ? "" : value).replace(/[&<>"']/g, c
 const date = value => value ? new Date(value * 1000).toLocaleString() : "—";
 let csrf = "", state = null, selected = "", link = null, linkHandler = null, pendingFinish = null;
 let refreshing = false;
+let importerBuilderDirty = false;
+const importerFields = [
+  ["date", "Date"], ["authorized_date", "Authorized date"], ["description", "Description"],
+  ["name", "Name"], ["merchant_name", "Merchant name"], ["original_description", "Original description"],
+  ["amount", "Amount"], ["amount_absolute", "Absolute amount"], ["debit", "Debit"], ["credit", "Credit"],
+  ["external_id", "External ID"], ["currency_code", "Currency code"], ["account_id", "Account ID"],
+  ["account_name", "Account name"], ["transaction_id", "Transaction ID"], ["payment_channel", "Payment channel"],
+  ["check_number", "Check number"], ["constant", "Constant value"], ["blank", "Blank"]
+];
+const defaultImporterColumns = [
+  {header:"Date", field:"date"}, {header:"Description", field:"description"},
+  {header:"Amount", field:"amount"}, {header:"External ID", field:"external_id"}
+];
 function status(text, error = false) { $("status").textContent = text; $("status").classList.toggle("error", error); }
-async function api(path, data) {
+async function api(path, data, download = false) {
   const options = data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(data)};
   const response = await fetch(path, options);
+  if (response.ok && download) return response.blob();
   const result = await response.json();
   if (!response.ok) {
     if (response.status === 401 && path !== "/api/login") showLogin();
@@ -19,7 +33,7 @@ function showLogin() {
   $("workspace").hidden = true; $("login-panel").hidden = false; $("logout").hidden = true;
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   $("import-password").value = ""; $("import-document").value = "";
-  for (const id of ["banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select"]) $(id).replaceChildren();
+  for (const id of ["banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select","importer-profile-list"]) $(id).replaceChildren();
   for (const id of ["profile-id","profile-name","profile-url","profile-start","profile-importers","export-password","recovery-input","recovery-password","recovery-import-password"]) $(id).value = "";
 }
 function activate() { $("workspace").hidden = false; $("login-panel").hidden = true; $("logout").hidden = false; }
@@ -42,6 +56,115 @@ function table(target, headers, rows) {
   $(target).innerHTML = rows.length ? `<table><thead><tr>${headers.map(h => `<th scope="col">${escape(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${escape(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : '<p class="help">No records yet.</p>';
 }
 function profileValue() { if (!selected) throw Error("Create or select a profile first."); return selected; }
+function importerFieldOptions(selectedField) {
+  return importerFields.map(([value, label]) => `<option value="${value}"${value === selectedField ? " selected" : ""}>${label}</option>`).join("");
+}
+function importerHeader(field) {
+  return (importerFields.find(([value]) => value === field) || ["", "Column"])[1];
+}
+function importerDefaults() {
+  return {importer_config:{}, csv:{date_format:"%Y-%m-%d", delimiter:",", encoding:"utf-8", decimal_separator:".",
+    thousands_separator:"", amount_sign:"inflow_positive", line_ending:"crlf", include_header:true,
+    columns:defaultImporterColumns.map(column => ({...column}))}};
+}
+function importerCardColumns(card) {
+  return Array.from(card.querySelectorAll("[data-importer-column]")).map(row => {
+    const column = {header:row.querySelector("[data-column-header]").value, field:row.querySelector("[data-column-field]").value};
+    if (column.field === "constant") column.value = row.querySelector("[data-column-value]").value;
+    return column;
+  });
+}
+function addImporterColumn(card, values = {}) {
+  const field = values.field || "external_id";
+  const row = document.createElement("tr");
+  row.dataset.importerColumn = "true";
+  row.innerHTML = `<td><input data-column-header aria-label="CSV header" value="${escape(values.header ?? importerHeader(field))}" placeholder="CSV header"></td>
+    <td><select data-column-field aria-label="Connector field">${importerFieldOptions(field)}</select></td>
+    <td><input data-column-value aria-label="Constant value" value="${escape(values.value ?? "")}" placeholder="Only for constant"></td>
+    <td><button type="button" class="danger small" data-remove-column>Remove</button></td>`;
+  card.querySelector("tbody").append(row);
+}
+async function downloadMockCsv(card) {
+  const name = card.querySelector("[data-importer-name]").value.trim().replace(/[^A-Za-z0-9_-]+/g, "-") || "importer-profile";
+  const filename = `mock-${name}.csv`;
+  const blob = await api("/api/importer-profiles/mock-csv", {csv:readImporterCsv(card)}, true);
+  downloadBlob(blob, filename);
+  status(`Downloaded ${filename}. Open it in Firefly III Data Importer to configure the column roles.`);
+}
+function importerExtras(profile, keys) {
+  return Object.fromEntries(Object.entries(profile || {}).filter(([key]) => !keys.includes(key)));
+}
+function importerCard(card, name, profile = importerDefaults()) {
+  const csv = profile.csv || {};
+  const columns = Array.isArray(csv.columns) && csv.columns.length ? csv.columns : defaultImporterColumns;
+  const config = profile.importer_config && typeof profile.importer_config === "object" ? profile.importer_config : {};
+  const profileExtras = importerExtras(profile, ["importer_config", "csv"]);
+  const csvExtras = importerExtras(csv, ["date_format", "delimiter", "encoding", "decimal_separator", "thousands_separator", "amount_sign", "line_ending", "include_header", "columns"]);
+  card.className = "importer-card";
+  card.dataset.profileExtras = JSON.stringify(profileExtras);
+  card.dataset.csvExtras = JSON.stringify(csvExtras);
+  card.innerHTML = `<div class="section-heading"><h4>Importer profile</h4>
+      <div class="button-row"><button type="button" class="secondary small" data-download-mock>Download mock CSV</button><button type="button" class="danger small" data-remove-importer>Remove profile</button></div></div>
+    <div class="grid">
+      <label>Profile name<input data-importer-name value="${escape(name)}" required pattern="[A-Za-z0-9_\\-]{1,80}" maxlength="80" placeholder="bank-chequing"></label>
+      <label>Date format (Python strftime)<input data-date-format value="${escape(csv.date_format ?? "%Y-%m-%d")}"></label>
+      <label>Delimiter<input data-delimiter value="${escape(csv.delimiter ?? ",")}"></label>
+      <label>Encoding<select data-encoding><option${(csv.encoding || "utf-8") === "utf-8" ? " selected" : ""}>utf-8</option><option${csv.encoding === "utf-8-sig" ? " selected" : ""}>utf-8-sig</option><option${csv.encoding === "cp1252" ? " selected" : ""}>cp1252</option><option${csv.encoding === "iso-8859-1" ? " selected" : ""}>iso-8859-1</option></select></label>
+      <label>Decimal separator<select data-decimal><option${(csv.decimal_separator || ".") === "." ? " selected" : ""}>.</option><option${csv.decimal_separator === "," ? " selected" : ""}>,</option></select></label>
+      <label>Thousands separator<select data-thousands><option${!csv.thousands_separator ? " selected" : ""} value="">none</option><option${csv.thousands_separator === "." ? " selected" : ""}>.</option><option${csv.thousands_separator === "," ? " selected" : ""}>,</option><option${csv.thousands_separator === " " ? " selected" : ""} value=" ">space</option></select></label>
+      <label>Amount sign<select data-amount-sign><option${(csv.amount_sign || "inflow_positive") === "inflow_positive" ? " selected" : ""}>inflow_positive</option><option${csv.amount_sign === "outflow_positive" ? " selected" : ""}>outflow_positive</option><option${csv.amount_sign === "absolute" ? " selected" : ""}>absolute</option></select></label>
+      <label>Line ending<select data-line-ending><option${(csv.line_ending || "crlf") === "crlf" ? " selected" : ""}>crlf</option><option${csv.line_ending === "lf" ? " selected" : ""}>lf</option></select></label>
+      <label class="check"><input data-include-header type="checkbox"${csv.include_header === false ? "" : " checked"}>Include CSV header</label>
+    </div>
+    <details open><summary>CSV columns and headers</summary><div class="scroll"><table class="importer-columns"><thead><tr><th>CSV header</th><th>Connector field</th><th>Constant value</th><th></th></tr></thead><tbody></tbody></table></div>
+      <button type="button" class="secondary small" data-add-column>Add CSV column</button></details>
+    <label>Load Firefly Data Importer configuration file<input data-importer-file type="file" accept=".json,application/json"></label>
+    <label>Or paste the exported Data Importer configuration JSON<textarea data-importer-config rows="4" spellcheck="false" placeholder='Paste the JSON exported by Firefly Data Importer'>${escape(JSON.stringify(config, null, 2))}</textarea></label>`;
+  columns.forEach(column => addImporterColumn(card, column));
+}
+function readImporterCsv(card) {
+  return {...JSON.parse(card.dataset.csvExtras), date_format:card.querySelector("[data-date-format]").value,
+    delimiter:card.querySelector("[data-delimiter]").value,
+    encoding:card.querySelector("[data-encoding]").value, decimal_separator:card.querySelector("[data-decimal]").value,
+    thousands_separator:card.querySelector("[data-thousands]").value, amount_sign:card.querySelector("[data-amount-sign]").value,
+    line_ending:card.querySelector("[data-line-ending]").value, include_header:card.querySelector("[data-include-header]").checked,
+    columns:importerCardColumns(card)};
+}
+function parseImporterConfig(text) {
+  const config = JSON.parse(text || "{}");
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw Error("Expected a Data Importer configuration object.");
+  return config;
+}
+function readImporterCards(requireConfig = true) {
+  const profiles = new Map();
+  for (const card of document.querySelectorAll(".importer-card")) {
+    const name = card.querySelector("[data-importer-name]").value.trim();
+    if (!name) throw Error("Each importer profile needs a name.");
+    if (profiles.has(name)) throw Error(`Importer profile ${name}: names must be unique.`);
+    let config;
+    try { config = parseImporterConfig(card.querySelector("[data-importer-config]").value); }
+    catch (_) { throw Error(`Importer profile ${name}: configuration JSON is invalid.`); }
+    if (requireConfig && !Object.keys(config).length) throw Error(`Importer profile ${name}: load or paste the exported Data Importer configuration.`);
+    profiles.set(name, {...JSON.parse(card.dataset.profileExtras), importer_config:config, csv:readImporterCsv(card)});
+  }
+  return Object.fromEntries(profiles);
+}
+function syncImporterJson() {
+  importerBuilderDirty = true;
+  try { $("profile-importers").value = JSON.stringify(readImporterCards(false), null, 2); } catch (_) {}
+}
+function renderImporterProfiles() {
+  const list = $("importer-profile-list"); list.replaceChildren();
+  let profiles;
+  try { profiles = JSON.parse($("profile-importers").value || "{}"); }
+  catch (_) { list.innerHTML = '<p class="help error">The advanced JSON is invalid. Fix it before using the guided editor.</p>'; return; }
+  if (!profiles || typeof profiles !== "object" || Array.isArray(profiles) || Object.values(profiles).some(profile => !profile || typeof profile !== "object" || Array.isArray(profile))) {
+    list.innerHTML = '<p class="help error">Importer profiles must be a JSON object.</p>'; return;
+  }
+  for (const [name, profile] of Object.entries(profiles)) {
+    const card = document.createElement("article"); importerCard(card, name, profile); list.append(card);
+  }
+}
 function editProfile(id) {
   const profile = state.profiles.find(p => p.id === id), config = profile ? profile.config : {};
   $("profile-id").value = profile ? profile.id : ""; $("profile-id").readOnly = Boolean(profile);
@@ -50,6 +173,7 @@ function editProfile(id) {
   $("profile-token").value = ""; $("profile-token").placeholder = profile && profile.has_firefly_token ? "Token saved; leave blank to retain" : "Firefly API token";
   $("profile-start").value = config.import_start_date || "";
   $("profile-importers").value = JSON.stringify(config.importer_profiles || {}, null, 2);
+  importerBuilderDirty = false; renderImporterProfiles();
 }
 async function refresh(resetEditor = false) {
   if (refreshing) return; refreshing = true;
@@ -171,9 +295,52 @@ $("logout").onclick = () => action($("logout"),async () => {if (link) await reco
 $("refresh").onclick = () => action($("refresh"),async () => {await refresh();status("Status refreshed. Unsaved profile settings have been retained; account mapping rows were reloaded.");});
 $("profile-select").onchange = () => {selected = $("profile-select").value;editProfile(selected);renderBanks();};
 $("new-profile").onclick = () => {editProfile("");$("profile-editor").open = true;$("profile-id").focus();};
+$("add-importer-profile").onclick = () => {
+  const list = $("importer-profile-list");
+  if (list.querySelector(".error")) { status("Fix the advanced importer profiles JSON before adding a profile.", true); return; }
+  const names = new Set(Array.from(list.querySelectorAll("[data-importer-name]"), input => input.value.trim()));
+  const base = "importer-profile"; let name = base, suffix = 2;
+  while (names.has(name)) name = `${base}-${suffix++}`;
+  const card = document.createElement("article");
+  importerCard(card, name);
+  list.append(card);
+  syncImporterJson();
+  card.querySelector("[data-importer-name]").focus();
+};
+$("profile-importers").addEventListener("change", () => { importerBuilderDirty = false; renderImporterProfiles(); });
+$("importer-profile-list").addEventListener("input", event => {
+  if (!event.target.matches("[data-importer-file]")) syncImporterJson();
+});
+$("importer-profile-list").addEventListener("change", async event => {
+  const input = event.target;
+  if (!input.matches("[data-importer-file]") || !input.files.length) return;
+  const file = input.files[0], card = input.closest(".importer-card");
+  try {
+    const config = parseImporterConfig(await file.text());
+    if (!Object.keys(config).length) throw Error("Empty configuration.");
+    if (!card.isConnected || input.files[0] !== file) return;
+    card.querySelector("[data-importer-config]").value = JSON.stringify(config, null, 2);
+    syncImporterJson();
+    status("Data Importer configuration loaded. Save the profile to keep it.");
+  } catch (_) {
+    status("Choose a non-empty JSON configuration exported by Firefly III Data Importer.", true);
+  } finally {
+    if (input.files[0] === file) input.value = "";
+  }
+});
+$("importer-profile-list").addEventListener("click", event => {
+  const target = event.target, card = target.closest(".importer-card");
+  if (!card) return;
+  if (target.closest("[data-add-column]")) { addImporterColumn(card); syncImporterJson(); }
+  if (target.closest("[data-remove-column]")) { target.closest("tr").remove(); syncImporterJson(); }
+  const download = target.closest("[data-download-mock]");
+  if (download) action(download, () => downloadMockCsv(card));
+  if (target.closest("[data-remove-importer]")) { card.remove(); syncImporterJson(); }
+});
 $("profile-form").onsubmit = e => {e.preventDefault();action(e.submitter,async () => {
   const id = $("profile-id").value.trim();
-  await api("/api/profiles",{id,name:$("profile-name").value.trim(),config:{mode:$("profile-mode").value,dry_run:$("profile-dry").value === "true",firefly_url:$("profile-url").value.trim(),firefly_token:$("profile-token").value.trim(),import_start_date:$("profile-start").value,importer_profiles:JSON.parse($("profile-importers").value)}});
+  const importerProfiles = importerBuilderDirty ? readImporterCards() : JSON.parse($("profile-importers").value || "{}");
+  await api("/api/profiles",{id,name:$("profile-name").value.trim(),config:{mode:$("profile-mode").value,dry_run:$("profile-dry").value === "true",firefly_url:$("profile-url").value.trim(),firefly_token:$("profile-token").value.trim(),import_start_date:$("profile-start").value,importer_profiles:importerProfiles}});
   selected = id;await refresh(true);status("Profile saved. Live mode enables actual imports; dry run preserves cursors.");
 });};
 $("delete-profile").onclick = () => action($("delete-profile"),async () => {if (!confirm("Delete this empty profile? Profiles with connection history are retained.")) return;await api(`/api/profiles/${encodeURIComponent(profileValue())}/delete`,{});selected = "";await refresh(true);status("Empty profile deleted.");});

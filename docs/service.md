@@ -168,8 +168,19 @@ on your LAN/VPN. The webhook route is never that OAuth return page.
 After exchange, the worker fetches metadata and stages initial updates. Unmapped
 accounts show `awaiting_mapping`; map each desired account or ignore it. Each
 mapping needs a Firefly account ID, currency, and (in importer mode) a named
-importer profile. Save a profile's complete `IMPORTER_PROFILES_JSON` using the
-existing environment generator and exported Data Importer configuration.
+importer profile. In the admin portal, open **Profiles & accounts**, create or
+select a profile, and use **Data Importer CSV profiles** to define the CSV
+format and columns. Click **Download mock CSV** on the profile card. The file
+contains a synthetic outflow and inflow formatted using that card's settings.
+Open it in Firefly III Data Importer and match the delimiter and header settings.
+For the default date format, enter `Y-m-d` in Data Importer. Select the default
+asset account if the CSV has no account column. Configure the column roles and
+duplicate detection, and map the connector's External ID column to Firefly's
+External ID role. Download the Data Importer configuration JSON and load the file or paste
+its contents into the same card. Save the connector profile and select the
+named importer profile under **Accounts & mappings**. To reuse profiles from
+the environment configuration generator, paste the `IMPORTER_PROFILES_JSON`
+value into the advanced JSON editor.
 
 New profiles default to dry run. Dry run does not stage/advance a new cursor,
 write CSVs or deliver transactions. Switch to Live only after inspecting your
