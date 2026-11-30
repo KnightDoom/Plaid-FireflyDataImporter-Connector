@@ -16,6 +16,24 @@ from cryptography.fernet import Fernet
 from plaid_firefly import Store
 
 
+class DatabaseKeyError(ValueError):
+    """The configured SQLite encryption key is missing or malformed."""
+
+
+def sqlite_error_detail(error):
+    # Extended SQLite codes retain the primary code in the low byte.
+    code = getattr(error, "sqlite_errorcode", 0) & 0xff
+    if code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM):
+        return "Cannot open or write SQLite. Check STATE_DB, the mounted volume, and write permissions."
+    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return "SQLite file is corrupt or invalid. Check the mounted file and backup."
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "SQLite is busy or locked. Check other processes using the database."
+    if code in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL):
+        return "SQLite storage I/O failed. Check the volume and available disk space."
+    return "SQLite operation failed. Check the database path, permissions and integrity."
+
+
 def setting(name, default=""):
     path = os.getenv(name + "_FILE")
     return Path(path).read_text(encoding="utf-8").strip() if path else os.getenv(name, default)
@@ -33,8 +51,11 @@ class Database:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.key = (key or setting("CONNECTOR_KEY")).encode()
         if not self.key:
-            raise ValueError("CONNECTOR_KEY_FILE (or CONNECTOR_KEY) is required; use the init command.")
-        self.cipher = Fernet(self.key)
+            raise DatabaseKeyError("CONNECTOR_KEY_FILE (or CONNECTOR_KEY) is required. Use the init command.")
+        try:
+            self.cipher = Fernet(self.key)
+        except ValueError:
+            raise DatabaseKeyError("The configured SQLite encryption key is invalid. Check the connector key secret.") from None
         with Store(self.path):
             pass
         with self.connect() as db:

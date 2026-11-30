@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from cryptography.fernet import Fernet
 import connector_service
 from portalocker.exceptions import LockException
 from service_locking import service_lock
@@ -72,6 +73,20 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(exit_error.exception.code, 1)
         self.assertIn("Service could not start/complete. Invalid configuration or input.", output.getvalue())
         self.assertNotIn(credential, output.getvalue())
+
+    def test_startup_reports_invalid_sqlite_without_file_contents(self):
+        output = io.StringIO()
+        script = connector_service.__file__
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "state.sqlite"
+            state_file.write_bytes(b"synthetic-private-file-data")
+            settings = {"STATE_DB": str(state_file), "CONNECTOR_KEY_FILE": "", "CONNECTOR_KEY": Fernet.generate_key().decode()}
+            with patch.dict(os.environ, settings), patch.object(sys, "argv", [script, "worker"]), redirect_stderr(output):
+                with self.assertRaises(SystemExit) as exit_error:
+                    runpy.run_path(script, run_name="__main__")
+        self.assertEqual(exit_error.exception.code, 1)
+        self.assertIn("ERROR worker: Service could not start/complete. SQLite file is corrupt or invalid", output.getvalue())
+        self.assertNotIn("synthetic-private-file-data", output.getvalue())
 
 
 if __name__ == "__main__":

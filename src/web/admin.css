@@ -17,4 +17,25 @@
 .importer-columns td input,.importer-columns td select{min-width:100px}
 #import-review-details{white-space:pre-wrap;overflow-wrap:anywhere}
 #banks [data-firefly-picker]{max-width:18rem}
+.activity-panel summary{font-size:1.1rem}
+.activity-panel:not([open]) summary{margin-bottom:0}
+.error-code {
+  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: .2em;
+  overflow-wrap: anywhere;
+}
+#hover-help {
+  position: fixed;
+  z-index: 20;
+  width: max-content;
+  max-width: min(20rem, calc(100vw - 16px));
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #183845;
+  color: #fff;
+  font-size: .85rem;
+  line-height: 1.4;
+  box-shadow: 0 2px 8px #182c3b33;
+}
 @media(max-width:700px){.section-heading{flex-direction:column}}

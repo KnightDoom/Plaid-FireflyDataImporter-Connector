@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from plaid_firefly import (CsvExporter, Store, SyncError, check_importer_profile,
+from plaid_firefly import (BalanceHistoryExporter, CsvExporter, Store, SyncError, check_importer_profile,
                           render_importer_csv, process_item)
 
 
@@ -81,6 +81,16 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(output, same_output)
             self.assertEqual(len(list(Path(tmp).glob('*.csv'))), 1)
             self.assertEqual(len(list(Path(tmp).glob('*.json'))), 1)
+
+    def test_balance_history_logs_when_destination_cannot_be_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Balance History").write_text("blocked directory", encoding="utf-8")
+            exporter = BalanceHistoryExporter({"private-bank-key": tmp})
+            with self.assertLogs("connector.export", level="ERROR") as logs, self.assertRaises(SyncError):
+                exporter.write("private-bank-key", "2026-11-08T00:00:00Z", [], {})
+            self.assertIn("Balance history export failed while creating the balance history directory", logs.output[0])
+            self.assertNotIn(tmp, logs.output[0])
+            self.assertNotIn("private-bank-key", logs.output[0])
 
     def test_unknown_profile_does_not_write(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import time
@@ -15,8 +16,23 @@ import requests
 from service_store import setting, token_digest
 
 
+LOG = logging.getLogger("connector.authentik")
+
+
 class OIDCError(ValueError):
     pass
+
+
+def request_provider(operation, request, url, failure, **options):
+    try:
+        response = request(url, timeout=10, allow_redirects=False, **options)
+    except requests.RequestException as error:
+        LOG.warning("Authentik %s failed (%s). Check the configured provider and connectivity.", operation, type(error).__name__)
+        raise
+    if response.status_code != 200:
+        LOG.warning("Authentik %s returned HTTP %d.", operation, response.status_code)
+        raise OIDCError(failure)
+    return response
 
 
 class Authentik:
@@ -52,9 +68,7 @@ class Authentik:
 
     def discovery(self):
         if self.metadata is None:
-            response = requests.get(self.discovery_url, timeout=10, allow_redirects=False)
-            if response.status_code != 200:
-                raise OIDCError("Discovery unavailable.")
+            response = request_provider("discovery", requests.get, self.discovery_url, "Discovery unavailable.")
             metadata = response.json()
             issuer = metadata.get("issuer")
             if not isinstance(issuer, str) or not issuer:
@@ -108,17 +122,13 @@ class Authentik:
 
     def complete(self, code, redirect_uri, nonce, verifier):
         metadata = self.discovery()
-        response = requests.post(metadata["token_endpoint"], data={"grant_type": "authorization_code",
+        response = request_provider("code exchange", requests.post, metadata["token_endpoint"], "Code exchange failed.", data={"grant_type": "authorization_code",
             "code": code, "redirect_uri": redirect_uri, "code_verifier": verifier},
-            auth=(self.client_id, self.client_secret), timeout=10, allow_redirects=False)
-        if response.status_code != 200:
-            raise OIDCError("Code exchange failed.")
+            auth=(self.client_id, self.client_secret))
         tokens = response.json()
         # Fetch current keys on each login, including signing-key rotation. No
         # access, refresh or ID token is persisted in browser cookies or DB.
-        response = requests.get(metadata["jwks_uri"], timeout=10, allow_redirects=False)
-        if response.status_code != 200:
-            raise OIDCError("Signing keys unavailable.")
+        response = request_provider("signing key lookup", requests.get, metadata["jwks_uri"], "Signing keys unavailable.")
         return self.validate(tokens["id_token"], nonce, response.json(), tokens.get("access_token", ""))
 
 

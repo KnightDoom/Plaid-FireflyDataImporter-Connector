@@ -1,13 +1,132 @@
 "use strict";
 const $ = id => document.getElementById(id);
+const hoverHelp = $("hover-help");
+const helpSelector = "[aria-description]";
+let helpTrigger = null, helpTimeout;
+
+function hideHelp() {
+  clearTimeout(helpTimeout);
+  hoverHelp.hidden = true;
+  helpTrigger = null;
+}
+
+function showHelp(trigger) {
+  clearTimeout(helpTimeout);
+  if (helpTrigger === trigger) return;
+  helpTrigger = trigger;
+  hoverHelp.textContent = trigger.getAttribute("aria-description");
+  hoverHelp.hidden = false;
+  positionHelp();
+}
+
+function positionHelp() {
+  if (!helpTrigger) return;
+  const target = helpTrigger.getBoundingClientRect();
+  if (!target.width || target.bottom <= 0 || target.top >= window.innerHeight) {
+    hideHelp();
+    return;
+  }
+  const tip = hoverHelp.getBoundingClientRect();
+  const margin = 8, gap = 4;
+  const left = target.left + (target.width - tip.width) / 2;
+  const top = target.bottom + gap + tip.height + margin <= window.innerHeight
+    ? target.bottom + gap : target.top - tip.height - gap;
+  hoverHelp.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - tip.width - margin))}px`;
+  hoverHelp.style.top = `${Math.max(margin, top)}px`;
+}
+
+document.addEventListener("pointerover", event => {
+  if (event.pointerType === "touch") return;
+  const trigger = event.target.closest(helpSelector);
+  if (trigger && !trigger.contains(event.relatedTarget)) showHelp(trigger);
+  if (hoverHelp.contains(event.target)) clearTimeout(helpTimeout);
+});
+document.addEventListener("pointerout", event => {
+  if (!helpTrigger || helpTrigger.matches(":focus-visible")) return;
+  const within = node => helpTrigger.contains(node) || hoverHelp.contains(node);
+  if (within(event.target) && !within(event.relatedTarget)) helpTimeout = setTimeout(hideHelp, 120);
+});
+document.addEventListener("focusin", event => {
+  if (event.target.matches(`${helpSelector}:focus-visible`)) showHelp(event.target);
+});
+document.addEventListener("focusout", event => {
+  if (event.target === helpTrigger && !helpTrigger.matches(":hover") && !hoverHelp.matches(":hover")) hideHelp();
+});
+document.addEventListener("keydown", event => { if (event.key === "Escape") hideHelp(); });
+document.addEventListener("click", hideHelp, true);
+window.addEventListener("scroll", positionHelp, true);
+window.addEventListener("resize", positionHelp);
+
 const escape = value => String(value == null ? "" : value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const errorHelp = {
+  CONNECTION_DISABLED: "Sync is paused for this bank. Enable imports and save its mappings before retrying.",
+  ENVIRONMENT_MISMATCH: "The bank connection and service use different Plaid environments. Check that the installation and connection are both Sandbox or both Production.",
+  MAPPING_REQUIRED: "An account is unmapped or its destination settings are incomplete. Map each account or mark it ignored, then save the mappings. Check the importer profile or Firefly settings for mapped accounts.",
+  PROFILE_INCOMPLETE: "Delivery settings are missing or invalid. Check the assigned importer profile and export directory in CSV mode, or the Firefly URL and API token in direct mode.",
+  DELIVERY_FAILED: "The worker could not deliver updates. Check its logs for the matching run number. Look for export directory, permission or disk-space errors in CSV mode, or Firefly connectivity and HTTP errors in direct mode.",
+  LOCAL_PROCESSING_ERROR: "The worker hit an internal error during the sync. Check its container logs for the matching run and verify the SQLite and export volumes.",
+  PLAID_UNAVAILABLE: "The connector could not complete the Plaid request. Check worker or admin logs for a network or TLS error, and check Plaid’s service status if it persists.",
+  PLAID_ERROR: "Plaid returned an API error without a specific code. Check the request ID and service logs for more detail.",
+  ITEM_ERROR: "Plaid reported a problem with this bank connection without a specific code. Check the connection and recent runs for more detail.",
+  PAGINATION_MUTATION: "The bank’s transaction data changed while Plaid was paging through it, and the worker’s pagination retries were exhausted. Let the scheduled retry run or try Sync now again later.",
+  TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION: "Plaid received new data during a paginated pull. Let the worker retry from the last saved cursor.",
+  ITEM_LOGIN_REQUIRED: "The bank requires a fresh login or consent. Use Renew authorization on the existing connection, complete Plaid Link, then run Sync now.",
+  needs_reauthorization: "The bank connection needs fresh credentials or consent. Use Renew authorization on the existing connection and complete Plaid Link.",
+  ACCESS_NOT_GRANTED: "The bank’s consent flow did not grant a required permission. Use Renew authorization and approve the requested account and transaction access.",
+  ADDITIONAL_CONSENT_REQUIRED: "This request requires a data scope the account holder has not granted. Renew authorization and review the consent options in Link.",
+  USER_PERMISSION_REVOKED: "The account holder revoked Plaid’s permission. Ask them to restore consent through the bank authorization flow if they want to resume syncing.",
+  INVALID_ACCESS_TOKEN: "Plaid rejected the saved token. Check that the connection and configured Plaid credentials belong to the same environment and Plaid account.",
+  INVALID_API_KEYS: "Plaid rejected the configured API credentials. Check the server’s Plaid client ID and secret for the selected environment.",
+  UNAUTHORIZED_ENVIRONMENT: "The configured Plaid credentials do not have access to this environment. Check the environment and authorized access in Plaid Dashboard.",
+  INVALID_LINK_TOKEN: "The prepared Link token is invalid or expired. Prepare a fresh Link session and open it again.",
+  INVALID_PUBLIC_TOKEN: "Plaid rejected the short-lived token from Link. Prepare a fresh Link session if the result can no longer be saved.",
+  INVALID_CREDENTIALS: "The institution rejected the bank login. Verify the login on the bank’s website and try again through Link.",
+  PASSWORD_RESET_REQUIRED: "The bank requires a password reset. Complete it on the bank’s website, then retry the authorization.",
+  USER_SETUP_REQUIRED: "The bank requires an account setup step. Sign in to the bank directly and complete any prompts before retrying Link.",
+  USER_INPUT_TIMEOUT: "Link timed out waiting for a response. Prepare a new session and complete any bank verification prompts.",
+  ITEM_LOCKED: "The institution has locked online access for this account. Follow the bank’s instructions to unlock it, then renew authorization.",
+  ITEM_NOT_FOUND: "Plaid could not find this connection. Verify the saved connection and the selected Plaid environment before linking again.",
+  PRODUCT_NOT_READY: "Plaid is still preparing the requested data. Wait for the initial update or the next scheduled retry.",
+  PRODUCT_NOT_ENABLED: "The requested Plaid product is unavailable for this connection. Check the product settings and granted consent in Plaid Dashboard.",
+  PRODUCTS_NOT_SUPPORTED: "The bank or this connection does not support the requested Plaid product. Check the institution’s product support in Plaid Dashboard.",
+  INVALID_PRODUCT: "The requested product is invalid or unavailable to the configured Plaid client. Check product access in Plaid Dashboard.",
+  INSTITUTION_DOWN: "Plaid cannot reach the bank because of an outage or maintenance. Check the institution’s status and retry later.",
+  INSTITUTION_NOT_RESPONDING: "The bank did not respond to Plaid in time. Check its service status and retry later.",
+  INSTITUTION_NO_LONGER_SUPPORTED: "Plaid no longer supports this bank connection. Check the institution’s current support in Plaid Dashboard.",
+  INTERNAL_SERVER_ERROR: "Plaid or the institution returned a server error. Let the retry run and use the request ID if you need to investigate a persistent failure.",
+  RATE_LIMIT_EXCEEDED: "Plaid throttled the request. Let the scheduled retry run and space out manual sync requests.",
+  ERROR: "This receipt is a Plaid Item error notification. Check the related Pull runs and Jobs for the specific failure code.",
+  "HTTP 400": "The service rejected the request as invalid. Check the submitted fields and the service’s logs for the validation detail.",
+  "HTTP 401": "The service rejected the credentials. Check the token or sign in again if your admin session expired.",
+  "HTTP 403": "The service denied access. Check the account’s permissions and confirm the request is reaching the correct service.",
+  "HTTP 404": "The requested endpoint or record was missing. Check the configured URL and reverse-proxy routes.",
+  "HTTP 409": "The request conflicted with current server state. Refresh the dashboard and check for running jobs or duplicate configuration.",
+  "HTTP 422": "The service could read the request but rejected its values. Check account mappings and the destination service’s validation logs.",
+  "HTTP 429": "The service rejected requests sent too quickly. Wait before retrying and avoid repeatedly starting manual syncs.",
+  "HTTP 500": "The destination reported an internal error. Check its logs for the matching request.",
+  "HTTP 502": "The service could not get a valid response from its upstream. Check the configured URL, proxy logs and connectivity.",
+  "HTTP 503": "The service was temporarily unavailable. Check readiness and service logs, then retry when it is reachable.",
+  "HTTP 504": "The upstream service timed out. Check its reachability and response times before retrying."
+};
+
+function isErrorCode(value) {
+  return typeof value === "string" && /^[A-Z][A-Z0-9_-]{1,99}$/.test(value);
+}
+
+function errorCodeMarkup(code) {
+  if (!code) return "";
+  const help = Object.hasOwn(errorHelp, code) ? errorHelp[code]
+    : "The connector or provider reported this code. Check the container logs for the related run and use the request ID or Link session ID, if shown, to investigate.";
+  return `<code class="error-code" tabindex="0" aria-description="${escape(help)}">${escape(code)}</code>`;
+}
 const date = value => value ? new Date(value * 1000).toLocaleString() : "—";
 let csrf = "", state = null, selected = "", link = null, linkHandler = null, pendingFinish = null;
-let refreshing = false;
+let refreshing = null;
 let advancedImporterEdited = false;
 let fireflyAccounts = null;
 let reviewedImport = null;
 const debugLog = [];
+const activityKeys = ["runs", "account_runs", "jobs", "link_sessions", "receipts", "audit", "reconciliation"];
 const importerFields = [
   ["date", "Date"], ["authorized_date", "Authorized date"], ["description", "Description"],
   ["name", "Name"], ["merchant_name", "Merchant name"], ["original_description", "Original description"],
@@ -22,7 +141,16 @@ const fireflyDelimiters = {comma:",", semicolon:";", tab:"\t"};
 const fireflyDateTokens = {Y:"%Y", y:"%y", m:"%m", d:"%d", M:"%b", F:"%B", D:"%a", l:"%A", H:"%H", h:"%I", i:"%M", s:"%S", A:"%p", O:"%z"};
 const fireflyColumnRoles = {date:"date_transaction", authorized_date:"date_process", description:"description",
   merchant_name:"internal_reference", external_id:"external-id", currency_code:"currency-code", transaction_id:"note"};
-function status(text, error = false) { $("status").textContent = text; $("status").classList.toggle("error", error); }
+function status(text, error = false, code = "") {
+  const output = $("status");
+  if (output.contains(helpTrigger)) hideHelp();
+  const message = escape(text);
+  if (code) output.innerHTML = [message, errorCodeMarkup(code)].filter(Boolean).join(" ");
+  else if (error) output.innerHTML = isErrorCode(text) ? errorCodeMarkup(text)
+    : message.replace(/\bHTTP [45]\d{2}\b/g, errorCodeMarkup);
+  else output.textContent = text;
+  output.classList.toggle("error", error);
+}
 async function api(path, data, download = false) {
   const options = data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(data)};
   const response = await fetch(path, options);
@@ -36,6 +164,7 @@ async function api(path, data, download = false) {
   return result;
 }
 function showLogin() {
+  hideHelp();
   $("workspace").hidden = true; $("login-panel").hidden = false; $("logout").hidden = true;
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   $("import-password").value = ""; $("import-document").value = "";
@@ -63,8 +192,14 @@ async function action(button, fn) {
   catch (error) { if (state) logDebug(label, "failed"); status(error.message, true); }
   finally { button.disabled = false; }
 }
+function errorCell(code, detail = "", prefix = "") { return {errorCode:code, detail, prefix}; }
 function table(target, headers, rows) {
-  $(target).innerHTML = rows.length ? `<table><thead><tr>${headers.map(h => `<th scope="col">${escape(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${escape(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : '<p class="help">No records yet.</p>';
+  const element = $(target);
+  if (element.contains(helpTrigger)) hideHelp();
+  const cellMarkup = cell => cell && Object.hasOwn(cell, "errorCode")
+    ? escape(cell.prefix) + [errorCodeMarkup(cell.errorCode), escape(cell.detail)].filter(Boolean).join(" / ")
+    : escape(cell);
+  element.innerHTML = rows.length ? `<table><thead><tr>${headers.map(h => `<th scope="col">${escape(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${cellMarkup(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : '<p class="help">No records yet.</p>';
 }
 function profileValue() { if (!selected) throw Error("Create or select a profile first."); return selected; }
 function importerFieldOptions(selectedField) {
@@ -101,7 +236,7 @@ function addImporterColumn(card, values) {
   row.innerHTML = `<td><input data-column-header aria-label="CSV header" value="${escape(header)}" placeholder="CSV header"></td>
     <td><select data-column-field aria-label="Connector field">${importerFieldOptions(field)}</select></td>
     <td><input data-column-value aria-label="Constant value" value="${escape(values?.value ?? "")}" placeholder="Only for constant"></td>
-    <td><button type="button" class="danger small" data-remove-column>Remove</button></td>`;
+    <td><button type="button" class="danger small" data-remove-column aria-description="Remove this column from the draft CSV layout.">Remove</button></td>`;
   card.querySelector("tbody").append(row);
 }
 function importerMockName(card) {
@@ -179,7 +314,7 @@ function importerCard(card, name, profile = importerDefaults(), originalName = "
   card.dataset.csvExtras = JSON.stringify(csvExtras);
   card.dataset.importerConfig = JSON.stringify(config);
   card.innerHTML = `<div class="section-heading"><h4>Importer profile</h4>
-      <div class="button-row"><button type="button" class="secondary small" data-duplicate-importer>Duplicate profile</button><button type="button" class="secondary small" data-download-mock>Download mock CSV</button><button type="button" class="secondary small" data-download-mock-json>Download mock JSON</button><button type="button" class="danger small" data-remove-importer>Remove profile</button></div></div>
+      <div class="button-row"><button type="button" class="secondary small" data-duplicate-importer aria-description="Copy the CSV layout and Firefly configuration into a new draft profile.">Duplicate profile</button><button type="button" class="secondary small" data-download-mock aria-description="Download two synthetic transactions formatted with this card’s CSV settings.">Download mock CSV</button><button type="button" class="secondary small" data-download-mock-json aria-description="Download a Firefly configuration with roles in CSV column order. Confirm the default asset account in Firefly.">Download mock JSON</button><button type="button" class="danger small" data-remove-importer aria-description="Remove this card from the draft. Review any bank mappings that use it before saving.">Remove profile</button></div></div>
     <div class="grid">
       <label>Profile name<input data-importer-name value="${escape(name)}" required pattern="[A-Za-z0-9_\\-]{1,80}" maxlength="80" placeholder="bank-chequing"></label>
       <label>Date format (Python strftime)<input data-date-format value="${escape(csv.date_format ?? "%Y-%m-%d")}"></label>
@@ -192,10 +327,10 @@ function importerCard(card, name, profile = importerDefaults(), originalName = "
       <label class="check"><input data-include-header type="checkbox"${csv.include_header === false ? "" : " checked"}>Include CSV header</label>
     </div>
     <details open><summary>CSV columns and headers</summary><div class="scroll"><table class="importer-columns"><thead><tr><th>CSV header</th><th>Connector field</th><th>Constant value</th><th></th></tr></thead><tbody></tbody></table></div>
-      <button type="button" class="secondary small" data-add-column>Add CSV column</button></details>
+      <button type="button" class="secondary small" data-add-column aria-description="Append a column to the CSV layout. Choose its connector field and header.">Add CSV column</button></details>
     <label>Choose a Firefly Data Importer configuration file<input data-importer-file type="file" accept=".json,application/json"></label>
     <label>Or paste the Firefly Data Importer configuration JSON<textarea data-importer-config rows="4" spellcheck="false" placeholder='Paste the JSON exported by Firefly Data Importer'>${Object.keys(config).length ? escape(JSON.stringify(config, null, 2)) : ""}</textarea></label>
-    <div class="button-row"><button type="button" class="secondary small" data-check-config>Check configuration</button><button type="button" class="secondary small" data-load-config>Load configuration</button></div>
+    <div class="button-row"><button type="button" class="secondary small" data-check-config aria-description="Compare the pasted Firefly JSON with the current CSV layout and format settings.">Check configuration</button><button type="button" class="secondary small" data-load-config aria-description="Validate the JSON, attach it to this draft and apply its date, delimiter and header settings.">Load configuration</button></div>
     <p class="help importer-result" data-config-result role="status"></p>`;
   columns.forEach(column => addImporterColumn(card, column));
 }
@@ -335,18 +470,40 @@ function editProfile(id) {
   $("profile-importers").value = JSON.stringify(importers, null, 2);
   advancedImporterEdited = false; renderImporterProfiles(importers);
 }
-async function refresh(resetEditor = false) {
-  if (refreshing) return; refreshing = true;
+async function refresh(resetEditor = false, {activityOnly = false} = {}) {
+  const session = csrf;
+  // Serialize state reads so an older response cannot replace a newer view.
+  while (refreshing) {
+    try { await refreshing; } catch (_) { /* The caller that started the request reports the error. */ }
+  }
+  if ($("workspace").hidden || csrf !== session) return;
+  refreshing = api("/api/state");
   try {
-    state = await api("/api/state");
+    const snapshot = await refreshing;
+    if ($("workspace").hidden || csrf !== session) return;
+    if (activityOnly && state) {
+      for (const key of activityKeys) state[key] = snapshot[key];
+      renderHistory();
+      return true;
+    }
+    state = snapshot;
     if (!state.profiles.some(p => p.id === selected)) selected = state.profiles[0]?.id || "";
     $("profile-select").innerHTML = state.profiles.length ? state.profiles.map(p => `<option value="${escape(p.id)}">${escape(p.name)} (${escape(p.id)})</option>`).join("") : '<option value="">Create your first profile</option>';
     $("profile-select").value = selected;
     if (resetEditor) editProfile(selected);
     renderBanks(); renderHistory();
-  } finally { refreshing = false; }
+    return true;
+  } finally { refreshing = null; }
+}
+function refreshActivity() {
+  const button = $("refresh-activity");
+  if (button.disabled) return;
+  return action(button, async () => {
+    if (await refresh(false, {activityOnly:true})) status("Activity refreshed.");
+  });
 }
 function renderBanks() {
+  if ($("banks").contains(helpTrigger)) hideHelp();
   $("banks").replaceChildren();
   const banks = state.connections.filter(c => c.profile === selected);
   if (!banks.length) { $("banks").textContent = "No bank connections in this profile."; return; }
@@ -355,7 +512,7 @@ function renderBanks() {
     const profile = state.profiles.find(p => p.id === selected);
     const importerNames = Object.keys(profile.config.importer_profiles || {});
     const ignored = bank.config.ignore_accounts || [], mappings = bank.config.accounts || {};
-    section.innerHTML = `<h3>${escape(bank.institution_name)} · ${escape(bank.key)}</h3><p class="help">${escape(bank.environment)} · Item ${escape(bank.item_id)} · <span class="status-label">${escape(bank.status)}</span></p>
+    section.innerHTML = `<h3>${escape(bank.institution_name)} · ${escape(bank.key)}</h3><p class="help">${escape(bank.environment)} · Item ${escape(bank.item_id)} · <span class="status-label">${isErrorCode(bank.status) || bank.status === "needs_reauthorization" ? errorCodeMarkup(bank.status) : escape(bank.status)}</span></p>
       <label class="check"><input type="checkbox" data-enabled ${bank.enabled ? "checked" : ""}>Enable imports for this connection</label>
       <label>Export directory (optional; must be beneath the server’s EXPORT_ROOT)<input data-destination value="${escape(bank.config.destination || "")}" placeholder="Default: /exports/${escape(bank.key)}/"></label>
       <div class="scroll"><table><thead><tr><th>Account</th><th>Cached balance</th><th>Firefly account ID</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
@@ -368,12 +525,13 @@ function renderBanks() {
           <td><input type="checkbox" data-ignore ${ignored.includes(a.account_id) ? "checked" : ""} aria-label="Ignore this account"></td></tr>`;
       }).join("")}</tbody></table></div><div class="toolbar" data-actions></div>`;
     const toolbar = section.querySelector("[data-actions]");
-    function button(label, fn, danger = false) {
+    function button(label, help, fn, danger = false) {
       const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.className = danger ? "danger" : "secondary";
+      b.setAttribute("aria-description", help);
       b.disabled = bank.status === "disconnected"; b.onclick = () => action(b, fn); toolbar.append(b);
     }
     const path = `/api/connections/${encodeURIComponent(bank.key)}`;
-    button("Save mappings", async () => {
+    button("Save mappings", "Save account assignments, ignored accounts and connection settings. An enabled bank queues a sync.", async () => {
       const accounts = {}, ignore_accounts = [];
       for (const row of section.querySelectorAll("tr[data-account]")) {
         const id = row.dataset.account;
@@ -387,15 +545,15 @@ function renderBanks() {
       await api(path + "/configure", {accounts,ignore_accounts,destination:section.querySelector("[data-destination]").value.trim(),enabled:section.querySelector("[data-enabled]").checked});
       status("Mappings saved. Enabled connections have queued work; refresh Activity for results."); await refresh();
     });
-    button("Sync now", async () => { const result = await api(path + "/action", {action:"sync"});status("Queued job " + result.job_id + ". Activity will show pull and account delivery outcomes."); });
-    button("Refresh accounts", async () => { await api(path + "/action", {action:"accounts"});await refresh();status("Account metadata and cached balances refreshed."); });
-    button("Live balance", async () => {
+    button("Sync now", "Queue a transaction pull for this bank. Live runs save the Plaid cursor when updates are staged. Dry runs preview changes.", async () => { const result = await api(path + "/action", {action:"sync"});status("Queued job " + result.job_id + ". Activity will show pull and account delivery outcomes."); });
+    button("Refresh accounts", "Reload bank account details and cached balances. Use Sync now to pull transactions.", async () => { await api(path + "/action", {action:"accounts"});await refresh();status("Account metadata and cached balances refreshed."); });
+    button("Live balance", "Request a fresh balance from Plaid. This call can be slow and is billed separately.", async () => {
       if (!confirm("Request a separately billed live balance refresh? This can take 30 seconds or more.")) return;
       await api(path + "/action", {action:"balance"}); await refresh(); status("Live balance request completed.");
     });
-    button("Renew authorization", async () => { $("bank-key").value = bank.key;$("link-mode").value = "update";$("link-form").scrollIntoView({behavior:"smooth"});status("Existing connection selected. Prepare Link, then open it to renew authorization."); });
-    button("Set webhook URL", async () => { await api(path + "/action", {action:"webhook"});status("Webhook URL update requested from Plaid. Check verified receipts for acknowledgement/delivery."); });
-    button("Disconnect", async () => {
+    button("Renew authorization", "Select this bank for reauthorization. Prepare and open Link to continue.", async () => { $("bank-key").value = bank.key;$("link-mode").value = "update";$("link-form").scrollIntoView({behavior:"smooth"});status("Existing connection selected. Prepare Link, then open it to renew authorization."); });
+    button("Set webhook URL", "Send the server’s configured webhook URL to Plaid for this connection.", async () => { await api(path + "/action", {action:"webhook"});status("Webhook URL update requested from Plaid. Check verified receipts for acknowledgement/delivery."); });
+    button("Disconnect", "Revoke Plaid access and stop imports for this bank. Exported files and Firefly records are retained.", async () => {
       if (!confirm("Revoke this bank connection in Plaid and stop importing it? Exported CSV files and downstream records remain.")) return;
       await api(path + "/action", {action:"disconnect"}); await refresh();status("Connection revoked; history retained.");
     }, true);
@@ -447,11 +605,13 @@ function restoreBankDrafts(drafts, renames) {
   }
 }
 function renderHistory() {
-  table("runs", ["Run", "Bank", "Trigger", "Started", "Finished", "Status", "Error / request ID"], state.runs.map(r => [r.id,r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,[r.error_code,r.request_id].filter(Boolean).join(" / ")]));
-  table("account-runs", ["Run", "Account", "Result", "Added / modified / removed", "Delivered / review", "Output / error"], state.account_runs.map(r => [r.run_id,r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,r.output_path || r.error_code]));
-  table("sessions", ["Bank / profile", "Action", "Started", "Result", "Session ID", "Error"], state.link_sessions.map(r => [r.bank_key + " / " + r.profile,r.mode,date(r.created),r.state,r.link_session_id,r.error_code]));
-  table("jobs", ["Job", "Bank", "Trigger", "Status", "Attempts", "Available", "Error"], state.jobs.map(r => [r.id,r.bank_key,r.trigger,r.state,r.attempts,date(r.available),r.last_error]));
-  table("receipts", ["Received", "Item", "Event", "Outcome"], state.receipts.map(r => [date(r.received),r.item_id,r.webhook_type + " / " + r.webhook_code,r.outcome]));
+  if ($("view-history").contains(helpTrigger)) hideHelp();
+  table("runs", ["Run", "Bank", "Trigger", "Started", "Finished", "Status", "Error / request ID"], state.runs.map(r => [r.id,r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,errorCell(r.error_code, r.request_id)]));
+  table("account-runs", ["Run", "Account", "Result", "Added / modified / removed", "Delivered / review", "Output / error"], state.account_runs.map(r => [r.run_id,r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, r.output_path)]));
+  table("sessions", ["Bank / profile", "Action", "Started", "Result", "Session ID", "Error"], state.link_sessions.map(r => [r.bank_key + " / " + r.profile,r.mode,date(r.created),r.state,r.link_session_id,errorCell(r.error_code)]));
+  table("jobs", ["Job", "Bank", "Trigger", "Status", "Attempts", "Available", "Error"], state.jobs.map(r => [r.id,r.bank_key,r.trigger,r.state,r.attempts,date(r.available),errorCell(r.last_error)]));
+  table("receipts", ["Received", "Item", "Event", "Outcome"], state.receipts.map(r => [date(r.received),r.item_id,
+    r.webhook_type === "ITEM" && r.webhook_code === "ERROR" ? errorCell("ERROR", "", "ITEM / ") : `${r.webhook_type} / ${r.webhook_code}`,r.outcome]));
   table("audit", ["Time", "Action", "Target"], state.audit.map(r => [date(r.at),r.action,r.target]));
   $("reviews").replaceChildren();
   const reviews = state.reconciliation.filter(r => r.status !== "review_acknowledged");
@@ -459,9 +619,10 @@ function renderHistory() {
   for (const record of reviews) {
     const p = document.createElement("p");p.textContent = record.external_id + " · " + record.status + " ";
     const b = document.createElement("button");b.className = "secondary";b.textContent = "Acknowledge reviewed";
+    b.setAttribute("aria-description", "Mark the item as reviewed after checking Firefly. This action only updates the review record.");
     b.onclick = () => action(b, async () => {
       if (!confirm("Have you reviewed and corrected the destination as needed? This only acknowledges the review.")) return;
-      await api("/api/reconciliation", {external_id:record.external_id});await refresh();
+      await api("/api/reconciliation", {external_id:record.external_id});await refresh(false, {activityOnly:true});
     });p.append(b);$("reviews").append(p);
   }
 }
@@ -474,7 +635,12 @@ async function finishLink() {
   if (!link || !pendingFinish) return;
   const button = $("retry-link"); button.disabled = true;
   try { await api(`/api/link/${link.id}/finish`,pendingFinish);clearLink();await refresh();status("Connection saved and initial sync queued. Map the retrieved accounts when the worker has fetched them."); }
-  catch (error) {button.hidden = false;status(error.message + " Retry saving this result before starting a new connection.",true);}
+  catch (error) {
+    button.hidden = false;
+    const retry = "Retry saving this result before starting a new connection.";
+    if (isErrorCode(error.message)) status(retry, true, error.message);
+    else status(`${error.message} ${retry}`, true);
+  }
   finally {button.disabled = false;}
 }
 function initializeLink(resume = false) {
@@ -487,7 +653,14 @@ function initializeLink(resume = false) {
       $("open-link").disabled = true;pendingFinish = {public_token,institution:metadata.institution,link_session_id:metadata.link_session_id};
       status("Saving the authorized connection…");await finishLink();
     },
-    onExit:async (error, metadata) => {await recordLink("EXIT", {...metadata,error_code:error?.error_code});clearLink();await refresh();status(error ? "Link ended with " + (error.display_message || error.error_code) + ". Prepare a new session to retry." : "Link closed. You can prepare another session.", Boolean(error));}
+    onExit:async (error, metadata) => {
+      await recordLink("EXIT", {...metadata,error_code:error?.error_code});clearLink();await refresh();
+      if (!error) status("Link closed. You can prepare another session.");
+      else {
+        const message = error.display_message && error.display_message !== error.error_code ? error.display_message : "Link ended.";
+        status(`${message} Prepare a new session to retry.`, true, error.error_code);
+      }
+    }
   };
   if (resume) options.receivedRedirectUri = location.href;
   linkHandler = Plaid.create(options);
@@ -497,6 +670,7 @@ $("login-form").onsubmit = e => {e.preventDefault();action(e.submitter || $("log
 });};
 $("logout").onclick = () => action($("logout"),async () => {if (link) await recordLink("EXIT");await api("/api/logout",{});clearLink();showLogin();status("Signed out.");});
 $("refresh").onclick = () => action($("refresh"),async () => {await refresh();status("Status refreshed. Unsaved profile settings have been retained; account mapping rows were reloaded.");});
+$("refresh-activity").onclick = refreshActivity;
 $("profile-select").onchange = () => {selected = $("profile-select").value;editProfile(selected);renderBanks();};
 $("new-profile").onclick = () => {editProfile("");$("profile-editor").open = true;$("profile-id").focus();};
 $("load-firefly-accounts").onclick = event => action(event.currentTarget, async () => {
@@ -615,7 +789,7 @@ $("link-form").onsubmit = e => {e.preventDefault();action($("prepare-link"),asyn
 $("open-link").onclick = () => linkHandler?.open();
 $("cancel-link").onclick = () => action($("cancel-link"),async () => {if (link) await recordLink("EXIT");clearLink();await refresh();status("Prepared session closed.");});
 $("retry-link").onclick = finishLink;
-$("recover").onclick = () => action($("recover"),async () => {if (!confirm("Queue one recovery sync for each enabled bank?")) return;const result = await api("/api/recover",{});await refresh();status("Queued recovery for " + result.queued + " connection(s).");});
+$("recover").onclick = () => action($("recover"),async () => {if (!confirm("Queue one recovery sync for each enabled bank?")) return;const result = await api("/api/recover",{});await refresh(false, {activityOnly:true});status("Queued recovery for " + result.queued + " connection(s).");});
 function clearImportReview() {
   reviewedImport = null;
   $("import-review").hidden = true;
@@ -736,6 +910,7 @@ $("recovery-import-form").onsubmit=e=>{e.preventDefault();action(e.submitter,asy
 });};
 for (const button of document.querySelectorAll("[data-view]")) button.onclick = () => {
   for (const other of document.querySelectorAll("[data-view]")) {$("view-" + other.dataset.view).hidden = other !== button;other.classList.toggle("active",other === button);}
+  if (button.dataset.view === "history") refreshActivity();
 };
 (async () => {
   try {

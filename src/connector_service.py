@@ -2,16 +2,32 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
+import logging
 import os
 import sqlite3
 import sys
 from pathlib import Path
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from werkzeug.security import generate_password_hash
 from portalocker.exceptions import LockException
+
+
+LOG = logging.getLogger("connector")
+SERVICE_ROLES = {"admin", "webhook", "worker"}
+
+
+def configure_service_logging(role):
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter(f"%(asctime)s %(levelname)s {role}: %(message)s"))
+    LOG.addHandler(handler)
+    LOG.setLevel(logging.INFO)
+    # Keep service status separate from legacy transaction and balance logs.
+    LOG.propagate = False
+    return handler
 
 
 class CommandError(ValueError):
@@ -23,7 +39,7 @@ def safe_error_detail(error):
         return str(error)
     # Filesystem, configuration and provider errors can contain raw inputs.
     if isinstance(error, FileNotFoundError):
-        return "A required file or directory was not found. Check the configured paths."
+        return "A required file or directory was not found. Check the configured paths and mounted secrets."
     if isinstance(error, FileExistsError):
         return "The output file already exists. Choose a new path."
     if isinstance(error, PermissionError):
@@ -31,7 +47,10 @@ def safe_error_detail(error):
     if isinstance(error, json.JSONDecodeError):
         return "Invalid JSON. Check the input file or JSON environment settings."
     if isinstance(error, sqlite3.Error):
-        return "SQLite operation failed. Check the database path, permissions and integrity."
+        from service_store import sqlite_error_detail
+        return sqlite_error_detail(error)
+    if isinstance(error, InvalidToken):
+        return "Stored data could not be decrypted. Check that the connector key matches this database."
     if isinstance(error, ValueError):
         return "Invalid configuration or input. Check the supplied settings and files."
     return "Check the configuration, input files and database permissions."
@@ -118,6 +137,20 @@ def main():
     parser.add_argument("--confirm-restore", action="store_true")
     parser.add_argument("--kind", choices=["config", "database"], default="config")
     args = parser.parse_args()
+    if args.role in SERVICE_ROLES:
+        handler = configure_service_logging(args.role)
+        try:
+            perform(args)
+        except LockException:
+            LOG.error("Service could not start. The state database is locked by an offline action.")
+            raise SystemExit(1) from None
+        except Exception as error:
+            LOG.error("Service could not start/complete. %s", safe_error_detail(error))
+            raise SystemExit(1) from None
+        finally:
+            LOG.removeHandler(handler)
+            handler.close()
+        return
     if args.role == "console":
         console()
         return
@@ -152,11 +185,20 @@ def perform(args):
 
 
 def run_role(args):
-    from service_store import Database, setting
-    database = Database()
+    from service_store import Database, DatabaseKeyError, setting
+    if args.role in SERVICE_ROLES and not Path(os.getenv("STATE_DB", "/config/state.sqlite")).exists():
+        LOG.warning("SQLite file missing at STATE_DB. Initializing a new database. Check the volume if state was expected.")
+    try:
+        database = Database()
+    except DatabaseKeyError as error:
+        raise CommandError(str(error)) from None
     if args.role == "worker":
         from service_worker import Worker
-        Worker(database).serve()
+        try:
+            worker = Worker(database)
+        except ValueError:
+            raise CommandError("Invalid worker configuration. Check PLAID_ENV and EXPORT_ROOT.") from None
+        worker.serve()
     elif args.role == "migrate-env":
         from service_migrate import import_document
         from service_api import PlaidClient
@@ -195,15 +237,25 @@ def run_role(args):
         result = import_bundle(database, document, password, os.getenv("PLAID_ENV", "sandbox"))
         print(f"Imported {result['profiles']} profile(s); connections are paused pending review.")
     else:
-        from waitress import serve
+        from waitress import create_server
         from service_api import create_admin, create_webhook
-        app = create_admin(database) if args.role == "admin" else create_webhook(database)
+        try:
+            app = create_admin(database) if args.role == "admin" else create_webhook(database)
+        except ValueError:
+            hint = "Check ADMIN_ORIGIN, ADMIN_AUTH_MODE, and sign-in secrets." if args.role == "admin" else "Check PLAID_ENV."
+            raise CommandError(f"Invalid service startup configuration. {hint}") from None
         port = 8080 if args.role == "admin" else 8081
         # Waitress binds inside its container. Compose host publication controls
         # which interface is reachable; admin defaults to host loopback only.
-        serve(app, host=os.getenv("SERVICE_BIND", "0.0.0.0"), port=port, threads=4,
-              channel_timeout=30, max_request_body_size=8 * 1024 * 1024 if args.role == "admin" else 65536,
-              clear_untrusted_proxy_headers=True, expose_tracebacks=False)
+        try:
+            server = create_server(app, host=os.getenv("SERVICE_BIND", "0.0.0.0"), port=port, threads=4,
+                                   channel_timeout=30, max_request_body_size=8 * 1024 * 1024 if args.role == "admin" else 65536,
+                                   clear_untrusted_proxy_headers=True, expose_tracebacks=False)
+        except (OSError, ValueError) as error:
+            hint = "The port is already in use." if getattr(error, "errno", None) == errno.EADDRINUSE else "Check SERVICE_BIND and port availability."
+            raise CommandError(f"Could not bind the HTTP listener on port {port}. {hint}") from None
+        LOG.info("Ready. Listening on port %d with the state database open.", port)
+        server.run()
 
 
 if __name__ == "__main__":

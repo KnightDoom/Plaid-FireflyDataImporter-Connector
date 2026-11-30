@@ -7,6 +7,7 @@ Kubernetes Secret; sqlite on a PVC stores cursors and minimal metadata.
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -23,6 +24,8 @@ from typing import Any
 import requests
 
 LOG = logging.getLogger("plaid_firefly")
+FIREFLY_LOG = logging.getLogger("connector.firefly")
+EXPORT_LOG = logging.getLogger("connector.export")
 PLAID_HOSTS = {
     "sandbox": "https://sandbox.plaid.com",
     "development": "https://development.plaid.com",
@@ -136,6 +139,13 @@ def fetch_balances(session: requests.Session, item: dict[str, Any], client_id: s
 class Store:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, timeout=30)
+        try:
+            self._initialize_schema()
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _initialize_schema(self):
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("CREATE TABLE IF NOT EXISTS cursors (item_key TEXT PRIMARY KEY, cursor TEXT NOT NULL)")
         self.db.execute("""CREATE TABLE IF NOT EXISTS ledger (
@@ -240,8 +250,10 @@ class Firefly:
                                             params={"type": "asset", "page": page, "limit": 100},
                                             timeout=10, allow_redirects=False)
             except requests.RequestException as exc:
+                FIREFLY_LOG.warning("Firefly account lookup failed (%s). Check the configured URL and connectivity.", type(exc).__name__)
                 raise SyncError("Could not reach Firefly to load asset accounts.") from exc
             if response.status_code != 200:
+                FIREFLY_LOG.warning("Firefly account lookup returned HTTP %d.", response.status_code)
                 raise SyncError(f"Firefly account lookup failed with HTTP {response.status_code}.")
             try:
                 payload = response.json()
@@ -262,23 +274,37 @@ class Firefly:
                                         headers=self.headers,
                                         params={"query": f'external_id:"{ext_id}"'}, timeout=45)
         except requests.RequestException as exc:
+            FIREFLY_LOG.warning("Firefly transaction lookup failed (%s). Check the configured URL and connectivity.", type(exc).__name__)
             raise SyncError("Firefly search failed due to a network error") from exc
         if response.status_code != 200:
+            FIREFLY_LOG.warning("Firefly transaction lookup returned HTTP %d.", response.status_code)
             raise SyncError(f"Firefly search failed with HTTP {response.status_code}")
-        for group in response.json().get("data", []):
-            for entry in group.get("attributes", {}).get("transactions", []):
-                if entry.get("external_id") == ext_id:
-                    return str(group["id"])
+        try:
+            groups = response.json()["data"]
+            if not isinstance(groups, list):
+                raise ValueError
+            for group in groups:
+                transactions = group["attributes"]["transactions"]
+                if not isinstance(transactions, list):
+                    raise ValueError
+                for entry in transactions:
+                    if entry.get("external_id") == ext_id:
+                        return firefly_group_id(group["id"])
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            FIREFLY_LOG.warning("Firefly transaction lookup returned an unreadable or incomplete response. Delivery will wait for a verified lookup.")
+            raise SyncError("Firefly search response could not be verified") from exc
         return None
 
     def store(self, tx: dict[str, Any], mapping: dict[str, Any], ext_id: str) -> str:
         value = Decimal(str(tx["amount"]))
         if value == 0:
+            FIREFLY_LOG.warning("Firefly delivery requires a mapping rule for zero-value transactions.")
             raise SyncError("Zero-value transactions require an explicit mapping rule")
         account_id = str(mapping["firefly_account_id"])
         counterparty = display_name(tx)
         currency = tx.get("iso_currency_code") or mapping.get("currency")
         if not currency:
+            FIREFLY_LOG.warning("Firefly delivery requires a supported transaction currency or mapped account currency.")
             raise SyncError("Missing supported ISO currency; configure account currency")
         part: dict[str, Any] = {
             "type": "withdrawal" if value > 0 else "deposit",
@@ -296,13 +322,22 @@ class Firefly:
                                                "error_if_duplicate_hash": True}, timeout=45)
         except requests.RequestException as exc:
             # The write might already have reached Firefly. Caller must re-check by external_id.
+            FIREFLY_LOG.warning("Firefly write failed (%s). The write outcome is uncertain.", type(exc).__name__)
             raise SyncError("Firefly write outcome uncertain; inspect/reconcile before retry") from exc
         if not response.ok:
+            FIREFLY_LOG.warning("Firefly write returned HTTP %d.", response.status_code)
             raise SyncError(f"Firefly rejected a transaction with HTTP {response.status_code}")
         try:
-            return str(response.json()["data"]["id"])
+            return firefly_group_id(response.json()["data"]["id"])
         except (KeyError, ValueError, TypeError) as exc:
+            FIREFLY_LOG.warning("Firefly write returned an unreadable or incomplete response. The write outcome is uncertain.")
             raise SyncError("Firefly write response could not be verified") from exc
+
+
+def firefly_group_id(value) -> str:
+    if type(value) not in (str, int) or not str(value).strip():
+        raise ValueError("Missing Firefly transaction group ID.")
+    return str(value)
 
 
 # Strict field allow-list avoids accidental attempts to read arbitrary private Plaid data.
@@ -451,6 +486,12 @@ def path_component(value: str) -> str:
     return component or "unknown"
 
 
+def log_export_error(output, stage, error):
+    error_name = errno.errorcode.get(error.errno, type(error).__name__)
+    EXPORT_LOG.error("%s failed while %s (%s). Check the configured export directory, volume permissions and disk space.",
+                     output, stage, error_name)
+
+
 class CsvExporter:
     def __init__(self, destinations: dict[str, str], profiles: dict[str, dict]):
         if not isinstance(destinations, dict) or not destinations:
@@ -480,7 +521,11 @@ class CsvExporter:
         if not profile_name or profile_name not in self.profiles:
             raise SyncError("A mapped Plaid account lacks a valid importer_profile; nothing exported")
         profile = self.profiles[profile_name]
-        csv_bytes = render_importer_csv(rows, account, profile)
+        try:
+            csv_bytes = render_importer_csv(rows, account, profile)
+        except (SyncError, ValueError):
+            EXPORT_LOG.error("CSV export could not format the batch. Check the profile’s encoding, date format and columns.")
+            raise
         cursor_hash = hashlib.sha256(batch_cursor.encode("utf-8")).hexdigest()[:16]
         file_name = (f"plaid-{path_component(bank_key)}-{path_component(account_id)}-"
                      f"{path_component(profile_name)}-{cursor_hash}.csv")
@@ -488,18 +533,24 @@ class CsvExporter:
         config_path = output_path.with_suffix(".json")
         temporary_csv = destination / f".{file_name}.{os.getpid()}.tmp"
         temporary_config = destination / f".{config_path.name}.{os.getpid()}.tmp"
+        stage = "creating the destination directory"
         try:
             destination.mkdir(parents=True, exist_ok=True)
+            stage = "writing the Firefly configuration JSON"
             temporary_config.write_text(
                 json.dumps(profile["importer_config"], sort_keys=True),
                 encoding="utf-8",
             )
+            stage = "writing the temporary CSV"
             temporary_csv.write_bytes(csv_bytes)
             # Publish the config first, then the CSV. A directory watcher will
             # never see a CSV without its matching importer configuration.
+            stage = "publishing the Firefly configuration JSON"
             os.replace(temporary_config, config_path)
+            stage = "publishing the CSV"
             os.replace(temporary_csv, output_path)
         except OSError as exc:
+            log_export_error("CSV export", stage, exc)
             try:
                 temporary_config.unlink(missing_ok=True)
                 temporary_csv.unlink(missing_ok=True)
@@ -531,8 +582,10 @@ class BalanceHistoryExporter:
         if destination is None:
             raise SyncError(f"No export destination configured for bank {bank_key!r}; cannot write balance history")
         history_dir = destination / "Balance History"
+        stage = "creating the balance history directory"
         try:
             history_dir.mkdir(parents=True, exist_ok=True)
+            stage = "appending a balance history row"
             for account in accounts:
                 account_id = str(account["account_id"])
                 balances = account.get("balances") or {}
@@ -556,6 +609,7 @@ class BalanceHistoryExporter:
                         new_transactions.get(account_id, 0),
                     ])
         except OSError as exc:
+            log_export_error("Balance history export", stage, exc)
             raise SyncError(f"Could not write balance history for bank {bank_key!r}") from exc
         LOG.info("Wrote balance history for %d accounts in bank %s to %s",
                  len(accounts), bank_key, history_dir)

@@ -248,11 +248,50 @@ sync for all enabled banks** once; there is no silent scheduled live polling.
 Pending jobs survive restarts. Operate one worker by default. SQLite is suitable
 for this single-host deployment, not a multi-host horizontally scaled service.
 
+To pull one bank manually, select its profile in **Profiles & accounts** and
+click **Sync now** under that bank in **Accounts & mappings**. Make sure the
+bank is enabled. Set **Write behavior** to **Live** and save the profile if you
+want the worker to persist the Plaid cursor and deliver updates. The worker
+saves the cursor when it stages a pull. **Activity & results** shows delivery
+separately. In CSV mode, the worker exports a CSV/JSON pair for Firefly III Data
+Importer to process. There is no separate Firefly cursor in the connector.
+
 ## History, balances and CSV semantics
+
+Follow the three roles with `docker compose logs -f admin webhook worker`.
+The admin and webhook roles log `Ready` after opening the database and binding
+their listeners. The worker logs its startup, emits a heartbeat about once a
+minute when idle, and logs each job’s start and outcome. A heartbeat confirms
+that the worker loop reached the database. It can be delayed while a job is in
+progress. To confirm that webhooks are reaching the service and imports are
+completing, check **Verified webhook receipts** and **Account delivery results**
+under **Activity & results**.
+
+If SQLite is missing at `STATE_DB`, the service logs that it is initializing a
+new database. On an upgrade, verify the mounted volume if you see this message
+and expected existing state. SQLite open, write, integrity, and lock failures
+have their own diagnostics. The logs also report listener binding failures and
+outbound request failures to Plaid, Firefly, or Authentik using the HTTP status or
+network error type. Provider checks happen when an operation uses the service.
+
+The worker logs the failed write or publish step for CSV, importer JSON, and
+balance history exports. Look for the operation and OS error name, such as
+`EACCES` or `ENOSPC`, when checking the mounted export volume. For direct
+Firefly delivery, the logs distinguish connection failures, HTTP errors, and
+responses the worker cannot verify. The run number links the failure to
+**Account delivery results**. An uncertain Firefly write is checked by external
+ID before retrying. The CSV mode worker reports file export status. Check the
+Data Importer’s own logs for failures when it consumes those files.
 
 Activity shows the latest 200 rows per category: Link sessions, Item runs,
 per-account delivery outcomes, jobs, verified receipts, reconciliation and admin
 audit. Times are stored in UTC and displayed using browser local time.
+Open a section to see its details. The view reloads activity when you open it.
+Use **Refresh activity** to fetch the latest results while keeping your open
+sections and unsaved account mapping edits in place.
+Hover over an underlined error code or move keyboard focus to it to see its
+meaning and suggested next steps. Keep the run number, request ID, or Link
+session ID handy when looking up the matching failure.
 
 - Direct mode records confirmed API imports separately from successful pulls.
 - Importer mode writes matching CSV + JSON sidecar pairs and reports

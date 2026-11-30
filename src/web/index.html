@@ -8,18 +8,18 @@
   <script src="/assets/admin.js" defer></script>
 </head>
 <body>
-<header><div><span class="eyebrow">FIREFLY CONNECTOR</span><h1>Bank connections</h1></div><div><span id="environment" class="badge">Private administration</span><button id="logout" class="secondary" hidden>Sign out</button></div></header>
+<header><div><span class="eyebrow">FIREFLY CONNECTOR</span><h1>Bank connections</h1></div><div><span id="environment" class="badge">Private administration</span><button id="logout" class="secondary" hidden aria-description="End this admin session and clear the dashboard’s browser state.">Sign out</button></div></header>
 <main>
   <p id="status" role="status" aria-live="polite">Connecting to your private service…</p>
   <section id="login-panel" class="panel narrow" hidden>
     <h2>Administrator sign in</h2><p>Profiles and financial connection data are available only to the administrator.</p>
     <p><a id="sso-login" href="/auth/oidc/login" hidden>Sign in with Authentik</a></p>
-    <form id="login-form"><label>Password<input id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></label><button>Sign in</button></form>
+    <form id="login-form"><label>Password<input id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></label><button aria-description="Open the private dashboard using the local administrator password.">Sign in</button></form>
   </section>
   <div id="workspace" hidden>
-    <nav aria-label="Dashboard"><button data-view="manage" class="active">Profiles &amp; accounts</button><button data-view="history">Activity &amp; results</button><button data-view="transfer">Import, export &amp; maintenance</button><button id="refresh" class="secondary">Refresh</button></nav>
+    <nav aria-label="Dashboard"><button data-view="manage" class="active" aria-description="Manage profiles, bank connections and account mappings.">Profiles &amp; accounts</button><button data-view="history" aria-description="Review sync jobs, account delivery outcomes, webhook receipts and diagnostics.">Activity &amp; results</button><button data-view="transfer" aria-description="Open configuration transfer, recovery and history retention tools.">Import, export &amp; maintenance</button><button id="refresh" class="secondary" aria-description="Reload saved dashboard state and job results. Account mapping rows reload from saved values.">Refresh</button></nav>
     <section id="view-manage">
-      <div class="toolbar"><label class="grow">Profile<select id="profile-select"></select></label><button id="new-profile" class="secondary">New profile</button></div>
+      <div class="toolbar"><label class="grow">Profile<select id="profile-select"></select></label><button id="new-profile" class="secondary" aria-description="Open a blank connector profile for a separate set of banks and settings.">New profile</button></div>
       <details class="panel" id="profile-editor" open><summary>Profile &amp; Firefly destination</summary>
         <form id="profile-form"><div class="grid">
           <label>Profile ID<input id="profile-id" required pattern="[A-Za-z0-9_-]{1,80}" maxlength="80" placeholder="person-one"></label>
@@ -31,7 +31,7 @@
           <label>Import from date (optional)<input id="profile-start" type="date"></label>
         </div>
         <section class="importer-editor" aria-labelledby="importer-editor-title">
-          <div class="section-heading"><h3 id="importer-editor-title">Data Importer CSV profiles</h3><button id="add-importer-profile" type="button" class="secondary small">Add importer profile</button></div>
+          <div class="section-heading"><h3 id="importer-editor-title">Data Importer CSV profiles</h3><button id="add-importer-profile" type="button" class="secondary small" aria-description="Create a CSV layout draft with every supported column selected.">Add importer profile</button></div>
           <ol class="help">
             <li>Add an importer profile. All supported CSV columns are selected. Remove any columns you do not need, then download the mock CSV and matching mock JSON.</li>
             <li>Open both files in Firefly III Data Importer and review the column roles and default asset account. Export the configuration JSON when ready.</li>
@@ -41,10 +41,10 @@
           <details class="advanced-json"><summary>Advanced: load or edit generated importer profiles JSON</summary>
             <label>Importer profiles JSON<textarea id="profile-importers" rows="8" spellcheck="false" placeholder='{"checking":{"csv":{"columns":[...]},"importer_config":{...}}}'>{}</textarea></label>
             <p class="help">Paste the <code>IMPORTER_PROFILES_JSON</code> value from the environment configuration generator. Check it against the current cards or load it to replace them.</p>
-            <div class="button-row"><button id="check-importer-profiles" type="button" class="secondary small">Check profiles JSON</button><button id="load-importer-profiles" type="button" class="secondary small">Load profiles JSON</button><button id="discard-importer-edits" type="button" class="secondary small">Discard advanced edits</button></div>
+            <div class="button-row"><button id="check-importer-profiles" type="button" class="secondary small" aria-description="Validate the advanced JSON and compare it with the current profile cards.">Check profiles JSON</button><button id="load-importer-profiles" type="button" class="secondary small" aria-description="Replace the current draft cards with the validated profile mapping from the advanced editor.">Load profiles JSON</button><button id="discard-importer-edits" type="button" class="secondary small" aria-description="Restore the advanced JSON from the current profile cards.">Discard advanced edits</button></div>
           </details>
         </section>
-        <div class="toolbar"><button>Save profile</button><button id="delete-profile" type="button" class="secondary">Delete empty profile</button></div></form>
+        <div class="toolbar"><button aria-description="Save Firefly settings and importer profiles for the selected connector profile.">Save profile</button><button id="delete-profile" type="button" class="secondary" aria-description="Delete a profile that has no bank connection history.">Delete empty profile</button></div></form>
       </details>
       <section class="panel"><h2>Add or renew a bank</h2><p>Your bank sign-in happens in Plaid Link or the bank website. The account holder must authorize access. Transactions and cached balances are requested; Production connections may incur Plaid charges.</p>
         <form id="link-form"><div class="grid">
@@ -53,50 +53,52 @@
           <label>History requested (days)<input id="history-days" type="number" min="1" max="730" value="90" required></label>
           <label>Connection action<select id="link-mode"><option value="new">Add new connection</option><option value="update">Renew existing connection</option></select></label>
         </div><label class="check"><input id="separate-login" type="checkbox"> This is a separate login at an already-linked institution (may create a separate billed Item)</label>
-        <div class="toolbar"><button id="prepare-link">Prepare Link</button><button id="open-link" type="button" disabled>Add / renew bank account</button><button id="cancel-link" type="button" class="secondary">Close prepared session</button><button id="retry-link" type="button" class="secondary" hidden>Retry saving Link result</button></div></form>
+        <div class="toolbar"><button id="prepare-link" aria-description="Request a Plaid Link session using the selected bank, country and history settings.">Prepare Link</button><button id="open-link" type="button" disabled aria-description="Open the prepared Plaid window to authorize or renew a bank connection.">Add / renew bank account</button><button id="cancel-link" type="button" class="secondary" aria-description="End the pending Plaid Link session on this tab.">Close prepared session</button><button id="retry-link" type="button" class="secondary" hidden aria-description="Retry saving the last authorization from this tab.">Retry saving Link result</button></div></form>
       </section>
-      <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save the profile’s Firefly URL and API token to load asset accounts. You can also enter Firefly account IDs manually.</p><button id="load-firefly-accounts" type="button" class="secondary">Load Firefly accounts</button><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
+      <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save the profile’s Firefly URL and API token to load asset accounts. You can also enter Firefly account IDs manually.</p><button id="load-firefly-accounts" type="button" class="secondary" aria-description="Load asset accounts using the profile’s saved Firefly URL and token.">Load Firefly accounts</button><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
     </section>
     <section id="view-history" hidden>
-      <details class="panel"><summary>Debug log &amp; state export</summary>
+      <div class="toolbar"><button id="refresh-activity" type="button" class="secondary" aria-description="Reload jobs, runs, delivery results, webhook receipts and the rest of the activity history.">Refresh activity</button></div>
+      <details class="panel activity-panel"><summary>Debug log &amp; state export</summary>
         <p class="help">Export recent browser actions and a summary of the current editor and service state. Credentials, account identifiers, balances and pasted configuration are excluded.</p>
         <label>Debug log<textarea id="debug-log" rows="8" readonly spellcheck="false"></textarea></label>
-        <div class="toolbar"><button id="export-debug-state" class="secondary">Export state JSON</button><button id="copy-debug-state" class="secondary">Copy state</button><button id="download-debug-log" class="secondary">Download debug log</button><button id="copy-debug-log" class="secondary">Copy log</button><button id="clear-debug-log" class="secondary">Clear debug log</button></div>
+        <div class="toolbar"><button id="export-debug-state" class="secondary" aria-description="Download a redacted summary of the editor, service state and recent browser actions.">Export state JSON</button><button id="copy-debug-state" class="secondary" aria-description="Copy the redacted editor and service summary to the clipboard.">Copy state</button><button id="download-debug-log" class="secondary" aria-description="Save recent browser actions and outcomes to a text file.">Download debug log</button><button id="copy-debug-log" class="secondary" aria-description="Copy recent browser actions and outcomes to the clipboard.">Copy log</button><button id="clear-debug-log" class="secondary" aria-description="Clear the browser’s current log.">Clear debug log</button></div>
         <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
       </details>
-      <div class="panel"><h2>Pull runs</h2><p>Item-level fetch status. Account delivery can partially succeed; inspect the account results below. Times are shown in your browser’s timezone.</p><div id="runs" class="scroll"></div></div>
-      <div class="panel"><h2>Account delivery results</h2><p>CSV output is exported / awaiting importer confirmation. File creation does not prove that Data Importer completed an import.</p><div id="account-runs" class="scroll"></div></div>
-      <div class="panel"><h2>Connections needing reconciliation</h2><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></div>
-      <div class="panel"><h2>Link sessions</h2><div id="sessions" class="scroll"></div></div>
-      <div class="panel"><h2>Jobs</h2><button id="recover" class="secondary">Queue recovery sync for all enabled banks</button><p class="help">Use after receiver downtime to retrieve current updates once. Normal updates are webhook-driven.</p><div id="jobs" class="scroll"></div></div>
-      <div class="panel"><h2>Verified webhook receipts</h2><div id="receipts" class="scroll"></div></div>
-      <div class="panel"><h2>Administrator audit history</h2><div id="audit" class="scroll"></div></div>
+      <details class="panel activity-panel" open><summary>Jobs</summary><button id="recover" class="secondary" aria-description="Queue a catch-up pull for every enabled bank in this service’s Plaid environment.">Queue recovery sync for all enabled banks</button><p class="help">Use after receiver downtime to retrieve current updates once. Normal updates are webhook-driven.</p><div id="jobs" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Pull runs</summary><p>Item-level fetch status. Account delivery can partially succeed; inspect the account results below. Times are shown in your browser’s timezone.</p><div id="runs" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Account delivery results</summary><p>CSV output is exported / awaiting importer confirmation. File creation does not prove that Data Importer completed an import.</p><div id="account-runs" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Link sessions</summary><div id="sessions" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Verified webhook receipts</summary><div id="receipts" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Administrator audit history</summary><div id="audit" class="scroll"></div></details>
     </section>
     <section id="view-transfer" hidden>
       <div class="panel"><h2>Database &amp; complete recovery</h2>
         <p>Download a consistent SQLite snapshot, or create a password-encrypted recovery bundle. Login sessions are removed from backups. Raw SQLite requires the matching encryption key, stored separately.</p>
-        <button id="download-sqlite" class="secondary">Download SQLite snapshot</button>
+        <button id="download-sqlite" class="secondary" aria-description="Download a consistent database copy. Restoring it requires its matching connector key.">Download SQLite snapshot</button>
         <form id="recovery-export-form"><label>Recovery contents<select id="recovery-kind"><option value="config">All profiles, bank connections, Firefly settings &amp; Plaid API secrets</option><option value="database">Full SQLite database, encryption key &amp; Plaid API secrets</option></select></label>
-          <label>Recovery password (12+ characters)<input id="recovery-password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label><button>Download encrypted recovery bundle</button></form>
+          <label>Recovery password (12+ characters)<input id="recovery-password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label><button aria-description="Download the selected recovery data encrypted with the password you provide.">Download encrypted recovery bundle</button></form>
         <p class="help">Full bundles contain the database key inside the password-encrypted payload. Protect the bundle and its password separately. CSV files are not included.</p>
         <details><summary>Restore SQLite or a full database bundle</summary><p>Stop admin, webhook and worker, then open the offline console and choose Restore database. Active services block restore. The command verifies the snapshot, re-encrypts data for this installation, keeps a pre-restore backup and revokes old sessions.</p><pre>docker compose stop admin webhook worker
 docker compose run --rm --no-deps worker console
 docker compose up -d admin webhook worker</pre></details>
       </div>
       <div class="panel"><h2>Import profiles &amp; Plaid secrets</h2><p>Use an encrypted configuration recovery bundle to import all profiles and their secrets. Existing IDs are never overwritten. Imported connections start paused; review mappings before enabling them. Plaid credentials apply to the selected environment across the service.</p>
-        <form id="recovery-import-form"><label>Configuration recovery JSON<textarea id="recovery-input" rows="6" spellcheck="false" required></textarea></label><label>Recovery password<input id="recovery-import-password" type="password" autocomplete="off" required></label><button>Import encrypted configuration</button></form>
+        <form id="recovery-import-form"><label>Configuration recovery JSON<textarea id="recovery-input" rows="6" spellcheck="false" required></textarea></label><label>Recovery password<input id="recovery-import-password" type="password" autocomplete="off" required></label><button aria-description="Restore profiles and credentials from an encrypted configuration bundle. Imported connections start paused.">Import encrypted configuration</button></form>
       </div>
       <div class="panel"><h2>Import existing bank configuration</h2><p>Paste a Link export, .env settings, or JSON to preview banks, importer profiles and conflicts. Existing bank keys, cursors and import history are preserved.</p>
-        <form id="import-form"><label>Target profile ID<input id="import-profile" required pattern="[A-Za-z0-9_\-]{1,80}"></label><label>Link JSON, encrypted JSON or .env text<textarea id="import-document" rows="8" required spellcheck="false" autocomplete="off"></textarea></label><label>Export password (encrypted JSON only)<input id="import-password" type="password" autocomplete="off"></label><button>Preview import</button></form>
-        <div id="import-review" hidden><h3>Import preview</h3><pre id="import-review-details"></pre><div id="import-review-banks" class="scroll"></div><div id="import-review-mappings" class="scroll"></div><button id="confirm-import" disabled>Import configuration</button></div>
+        <form id="import-form"><label>Target profile ID<input id="import-profile" required pattern="[A-Za-z0-9_\-]{1,80}"></label><label>Link JSON, encrypted JSON or .env text<textarea id="import-document" rows="8" required spellcheck="false" autocomplete="off"></textarea></label><label>Export password (encrypted JSON only)<input id="import-password" type="password" autocomplete="off"></label><button aria-description="Validate the source and show the proposed mappings, destinations and conflicts before saving.">Preview import</button></form>
+        <div id="import-review" hidden><h3>Import preview</h3><pre id="import-review-details"></pre><div id="import-review-banks" class="scroll"></div><div id="import-review-mappings" class="scroll"></div><button id="confirm-import" disabled aria-description="Apply the previewed configuration and check for conflicts again.">Import configuration</button></div>
       </div>
       <div class="panel"><h2>Export selected profile</h2><p>Explicit export includes bank access tokens. Encrypted JSON can be opened by the existing environment configurator. Keep the password separate from the file.</p>
-        <form id="export-form"><label>Format<select id="export-format"><option value="encrypted">Password-encrypted JSON</option><option value="plain">Plaintext JSON (sensitive)</option></select></label><label>Export password (12+ characters)<input id="export-password" type="password" autocomplete="new-password"></label><button>Generate export</button></form>
-        <label>Export JSON<textarea id="export-document" rows="8" readonly spellcheck="false"></textarea></label><div class="toolbar"><button id="copy-export" class="secondary">Copy export</button><button id="download-export" class="secondary">Download export</button><button id="clear-export" class="secondary">Clear export</button></div>
+        <form id="export-form"><label>Format<select id="export-format"><option value="encrypted">Password-encrypted JSON</option><option value="plain">Plaintext JSON (sensitive)</option></select></label><label>Export password (12+ characters)<input id="export-password" type="password" autocomplete="new-password"></label><button aria-description="Prepare a portable export of the selected profile, including its bank access tokens.">Generate export</button></form>
+        <label>Export JSON<textarea id="export-document" rows="8" readonly spellcheck="false"></textarea></label><div class="toolbar"><button id="copy-export" class="secondary" aria-description="Copy the generated profile export to the clipboard.">Copy export</button><button id="download-export" class="secondary" aria-description="Download the generated profile export as a JSON file.">Download export</button><button id="clear-export" class="secondary" aria-description="Clear the generated JSON and export password from the page.">Clear export</button></div>
       </div>
-      <div class="panel"><h2>History retention</h2><p>Prune old run/session/receipt history and delivered staging data. Active jobs, pending batches, cursors and import deduplication ledger are preserved. Export files are retained until you remove them through your storage policy.</p><form id="retention-form"><label>Keep history for days<input id="retention-days" type="number" min="7" max="3650" value="90"></label><button>Prune history</button></form></div>
+      <div class="panel"><h2>History retention</h2><p>Prune old run/session/receipt history and delivered staging data. Active jobs, pending batches, cursors and import deduplication ledger are preserved. Export files are retained until you remove them through your storage policy.</p><form id="retention-form"><label>Keep history for days<input id="retention-days" type="number" min="7" max="3650" value="90"></label><button aria-description="Remove history older than the chosen age while keeping active jobs, cursors and the import ledger.">Prune history</button></form></div>
     </section>
   </div>
 </main>
+<div id="hover-help" aria-hidden="true" hidden></div>
 </body>
 </html>

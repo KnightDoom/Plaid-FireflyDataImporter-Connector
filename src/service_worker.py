@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -12,7 +14,11 @@ import requests
 
 from plaid_firefly import BalanceHistoryExporter, CsvExporter, Firefly, Store, SyncError, external_id, process_item
 from service_api import HOSTS, PlaidClient, PlaidFailure, account_metadata
-from service_store import Database, setting
+from service_store import Database, setting, sqlite_error_detail
+
+
+LOG = logging.getLogger("connector.worker")
+HEARTBEAT_INTERVAL = 60
 
 
 class Worker:
@@ -57,7 +63,9 @@ class Worker:
         thread.start()
         with self.db.connect() as conn:
             run_id = conn.execute("INSERT INTO runs(job_id,bank_key,trigger,started,status) VALUES (?,?,?,?,'running')", (job["id"], job["bank_key"], job["trigger"], time.time())).lastrowid
+        LOG.info("Started job %d (run %d).", job["id"], run_id)
         error_code, request_id, retryable, status = "", "", False, "success"
+        retry_scheduled = False
         try:
             connection = self.db.connection(job["bank_key"])
             if not connection["enabled"] or connection["status"] == "disconnected":
@@ -106,9 +114,7 @@ class Worker:
                     counts[record["account_id"]] = counts.get(record["account_id"], 0) + json.loads(record["counts"])["delivered"]
                 with Store(self.db.path) as store:
                     store.record_balance_snapshots(connection["key"], pulled_at, store.cursor(connection["key"]) or "", metadata)
-                destination = Path(connection["config"].get("destination") or self.root / connection["key"]).resolve()
-                if not destination.is_relative_to(self.root) or destination == self.root:
-                    raise SyncError("PROFILE_INCOMPLETE")
+                destination = self.export_destination(connection, run_id)
                 BalanceHistoryExporter({connection["key"]: str(destination)}).write(connection["key"], pulled_at, metadata, counts)
         except PlaidFailure as error:
             error_code, request_id, retryable = error.code, error.request_id, error.retryable
@@ -122,6 +128,9 @@ class Worker:
             error_code = message if message in {"MAPPING_REQUIRED", "ENVIRONMENT_MISMATCH", "CONNECTION_DISABLED", "PROFILE_INCOMPLETE"} else "DELIVERY_FAILED"
             retryable = error_code == "DELIVERY_FAILED"
             status = "awaiting_configuration" if error_code in {"MAPPING_REQUIRED", "PROFILE_INCOMPLETE"} else "failed"
+        except sqlite3.Error as error:
+            LOG.error("Job %d failed while accessing state. %s", job["id"], sqlite_error_detail(error))
+            error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
         except Exception:
             error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
         finally:
@@ -134,11 +143,26 @@ class Worker:
                     if retryable and job["attempts"] < 8:
                         delay = min(3600, 15 * 2 ** (job["attempts"] - 1)) + random.uniform(0, 10)
                         conn.execute("UPDATE jobs SET state='queued',available=?,last_error=?,lease_token=NULL WHERE id=?", (time.time() + delay, error_code, job["id"]))
+                        retry_scheduled = True
                     else:
                         conn.execute("UPDATE jobs SET state=?,last_error=?,lease_token=NULL WHERE id=?", ("failed" if error_code else "done", error_code, job["id"]))
                         if active["again"] and not error_code:
                             self.db.enqueue(job["bank_key"], "coalesced_webhook", conn)
+            level = logging.WARNING if error_code or not active else logging.INFO
+            LOG.log(level, "Finished job %d (run %d) with status %s%s. See Activity & results for details.",
+                    job["id"], run_id, status if active else "lease_lost", "; retry scheduled" if retry_scheduled else "")
         return True
+
+    def export_destination(self, connection, run_id):
+        try:
+            destination = Path(connection["config"].get("destination") or self.root / connection["key"]).resolve()
+        except (OSError, RuntimeError, ValueError):
+            LOG.error("Run %d could not resolve the export directory. Check the configured path and mounted volume.", run_id)
+            raise
+        if not destination.is_relative_to(self.root) or destination == self.root:
+            LOG.error("Run %d cannot export to the configured directory. Choose a subdirectory of EXPORT_ROOT.", run_id)
+            raise SyncError("PROFILE_INCOMPLETE")
+        return destination
 
     def deliver(self, connection, profile, batch, run_id, guard):
         added, modified, removed, cursor = self.db.decrypt(batch["payload"])
@@ -147,9 +171,7 @@ class Worker:
         ids = set(mappings) | ignored | {a["account_id"] for a in connection["metadata"]} | {tx["account_id"] for tx in added + modified + removed}
         incomplete, failures = False, False
         mode, dry_run = profile.get("mode", "importer"), profile.get("dry_run", True)
-        destination = Path(connection["config"].get("destination") or self.root / connection["key"]).resolve()
-        if not destination.is_relative_to(self.root) or destination == self.root:
-            raise SyncError("PROFILE_INCOMPLETE")
+        destination = self.export_destination(connection, run_id)
         # Persist the per-account results in the encrypted batch, so a crash after
         # CSV publication reuses its deterministic filename and original payload.
         for account_id in sorted(ids):
@@ -174,8 +196,10 @@ class Worker:
                             if mappings[account_id].get("importer_profile") not in exporter.profiles:
                                 raise ValueError()
                         except (SyncError, ValueError):
+                            LOG.warning("Run %d cannot export CSV. Check the assigned importer profile and its configuration.", run_id)
                             raise SyncError("PROFILE_INCOMPLETE") from None
                     elif not profile.get("firefly_url") or not profile.get("firefly_token"):
+                        LOG.warning("Run %d cannot deliver to Firefly. Save the Firefly URL and API token in the profile.", run_id)
                         raise SyncError("PROFILE_INCOMPLETE")
                     # CSV ledger marks commit together. A crash after file publication
                     # before this commit replays the identical batch filename/content.
@@ -195,6 +219,9 @@ class Worker:
                 account_status = "awaiting_configuration" if error == "PROFILE_INCOMPLETE" else "failed"
                 incomplete |= error == "PROFILE_INCOMPLETE"
                 failures |= error != "PROFILE_INCOMPLETE"
+                if error == "DELIVERY_FAILED":
+                    LOG.error("Run %d had a %s delivery failure for an account. See Account delivery results.",
+                              run_id, "CSV" if mode == "importer" else "Firefly API")
                 # Direct API delivery may have committed some transactions before
                 # a later write failed. Report those successes rather than zero.
                 with Store(self.db.path) as after_store:
@@ -217,9 +244,18 @@ class Worker:
         import signal
         signal.signal(signal.SIGTERM, lambda *_: stopping.set())
         signal.signal(signal.SIGINT, lambda *_: stopping.set())
+        LOG.info("Ready. Checking the state database for queued jobs.")
+        next_heartbeat = time.monotonic()
         while not stopping.is_set():
-            if not self.run_once():
+            processed = self.run_once()
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                LOG.info("Heartbeat. Database reachable. %s", "Worker checked the queue and handled a job." if processed
+                         else "No job ready. Waiting for work.")
+                next_heartbeat = now + HEARTBEAT_INTERVAL
+            if not processed:
                 stopping.wait(2)
+        LOG.info("Stopped.")
 
 
 class CsvDeliveryStore(Store):

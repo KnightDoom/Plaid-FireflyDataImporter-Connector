@@ -1,22 +1,25 @@
 """Service integration tests with synthetic Plaid data and real signatures/SQLite."""
+import errno
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import jwt
+import requests
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives.asymmetric import ec
 from werkzeug.security import generate_password_hash
 
-from plaid_firefly import Store, SyncError
+from plaid_firefly import Firefly, Store, SyncError
 from service_api import create_admin, create_webhook, WebhookVerifier, PlaidClient, PlaidFailure
 from service_migrate import import_document, encrypt_export, decrypt_export
 from service_store import Database
@@ -126,6 +129,59 @@ class ServiceTests(unittest.TestCase):
         self.post("/api/logout", {})
         self.assertEqual(self.admin.get("/api/state", base_url=BASE).status_code, 401)
 
+    def test_provider_network_failures_keep_private_details_out_of_logs(self):
+        with patch("service_api.setting", return_value="synthetic-credential"), patch(
+                "service_api.requests.post", side_effect=requests.exceptions.SSLError("synthetic-private-detail")), self.assertLogs(
+                    "connector.api", level="WARNING") as logs:
+            with self.assertRaises(PlaidFailure) as failure:
+                PlaidClient("sandbox").call("/item/get")
+        self.assertTrue(failure.exception.retryable)
+        self.assertIn("Plaid request failed (SSLError)", logs.output[0])
+        self.assertNotIn("synthetic-", logs.output[0])
+        with requests.Session() as session, patch.object(session, "get", side_effect=requests.Timeout("another-private-detail")), self.assertLogs(
+                "connector.firefly", level="WARNING") as logs:
+            with self.assertRaises(SyncError):
+                Firefly(session, "http://firefly.test", "synthetic-credential").asset_accounts()
+        self.assertIn("Firefly account lookup failed (Timeout)", logs.output[0])
+        self.assertNotIn("private-detail", logs.output[0])
+
+    def test_unverified_firefly_response_logs_failure_without_response_values(self):
+        session = Mock()
+        session.get.return_value = Mock(status_code=200)
+        session.get.return_value.json.return_value = {"error": "synthetic-private-search-detail"}
+        session.post.return_value = Mock(ok=True)
+        session.post.return_value.json.return_value = {"data": {"id": None}, "detail": "synthetic-private-write-detail"}
+        firefly = Firefly(session, "http://firefly.test", "synthetic-credential")
+        with self.assertLogs("connector.firefly", level="WARNING") as logs:
+            with self.assertRaises(SyncError):
+                firefly.find("synthetic-private-reference")
+            session.post.assert_not_called()
+            with self.assertRaises(SyncError):
+                firefly.store(TX, {"firefly_account_id": 7}, "synthetic-private-reference")
+            session.post.side_effect = requests.ConnectionError("synthetic-private-connection-detail")
+            with self.assertRaises(SyncError):
+                firefly.store(TX, {"firefly_account_id": 7}, "synthetic-private-reference")
+            session.post.side_effect = None
+            session.post.return_value = Mock(ok=False, status_code=422)
+            with self.assertRaises(SyncError):
+                firefly.store(TX, {"firefly_account_id": 7}, "synthetic-private-reference")
+        self.assertTrue(any("transaction lookup returned an unreadable or incomplete response" in line for line in logs.output))
+        self.assertTrue(any("write outcome is uncertain" in line for line in logs.output))
+        self.assertTrue(any("Firefly write failed (ConnectionError)" in line for line in logs.output))
+        self.assertTrue(any("Firefly write returned HTTP 422" in line for line in logs.output))
+        self.assertTrue(all("synthetic-" not in line for line in logs.output))
+        session.get.return_value.json.return_value = {"data": []}
+        self.assertIsNone(firefly.find("synthetic-private-reference"))
+
+    def test_verified_webhook_logs_database_failure_without_private_detail(self):
+        payload, token = self.plaid.signed({"item_id": "synthetic-item", "webhook_type": "TRANSACTIONS", "webhook_code": "SYNC_UPDATES_AVAILABLE"})
+        with patch.object(self.db, "connect", side_effect=sqlite3.OperationalError("synthetic-private-database-detail")), self.assertLogs(
+                "connector.api", level="ERROR") as logs:
+            response = self.webhook.post("/webhooks/plaid", data=payload, headers={"Plaid-Verification": token})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Webhook could not persist the delivery. SQLite operation failed", logs.output[0])
+        self.assertNotIn("synthetic-", logs.output[0])
+
     def test_login_rate_limit_and_wrong_origin(self):
         outsider = self.app.test_client()
         for _ in range(5):
@@ -223,8 +279,14 @@ class ServiceTests(unittest.TestCase):
     def test_delivery_failure_preserves_staged_batch_for_retry(self):
         self.setup_bank()
         worker = Worker(self.db, self.plaid, self.root / "exports")
-        with patch("service_worker.CsvExporter.write", side_effect=SyncError("test failure")):
-            worker.run_once()
+        with self.assertLogs("connector", level="INFO") as logs:
+            with patch("plaid_firefly.os.replace", side_effect=PermissionError(errno.EACCES, "test failure detail")):
+                worker.run_once()
+        self.assertTrue(any("Started job" in entry for entry in logs.output))
+        self.assertTrue(any("CSV export failed while publishing the Firefly configuration JSON (EACCES)" in entry for entry in logs.output))
+        self.assertTrue(any("CSV delivery failure for an account" in entry for entry in logs.output))
+        self.assertTrue(any("status failed; retry scheduled" in entry for entry in logs.output))
+        self.assertTrue(all("test failure detail" not in entry and "bank-one" not in entry for entry in logs.output))
         snapshot = self.db.snapshot()
         self.assertEqual(snapshot["jobs"][0]["state"], "queued")
         self.assertEqual(snapshot["account_runs"][0]["status"], "failed")

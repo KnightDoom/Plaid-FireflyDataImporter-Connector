@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,10 +21,11 @@ from werkzeug.security import check_password_hash
 
 from plaid_firefly import Firefly, SyncError, check_importer_profile, render_mock_importer_csv
 from service_migrate import MigrationConflict, MigrationError
-from service_store import Database, identifier, setting, token_digest
+from service_store import Database, identifier, setting, sqlite_error_detail, token_digest
 
 HOSTS = {"sandbox": "https://sandbox.plaid.com", "production": "https://production.plaid.com"}
 STATIC = Path(__file__).with_name("web")
+LOG = logging.getLogger("connector.api")
 
 
 class PlaidFailure(Exception):
@@ -40,18 +42,31 @@ class PlaidClient:
             raise ValueError("PLAID_ENV must be sandbox or production.")
 
     def call(self, path, data=None, timeout=90):
-        credentials = self.database.plaid_credentials(self.environment) if self.database else {"client_id": setting("PLAID_CLIENT_ID"), "secret": setting("PLAID_SECRET")}
+        try:
+            credentials = self.database.plaid_credentials(self.environment) if self.database else {"client_id": setting("PLAID_CLIENT_ID"), "secret": setting("PLAID_SECRET")}
+        except OSError:
+            LOG.error("Cannot read the Plaid credential files. Check the mounted secrets and their permissions.")
+            raise
         client_id, secret = credentials.get("client_id"), credentials.get("secret")
         if not client_id or not secret:
+            LOG.error("Plaid credentials are missing for the configured environment.")
             raise ValueError("Configure server-side Plaid credentials first.")
         try:
             response = requests.post(HOSTS[self.environment] + path,
                 json={**(data or {}), "client_id": client_id, "secret": secret},
                 headers={"Plaid-Version": "2020-09-14"}, timeout=timeout)
+        except requests.RequestException as error:
+            LOG.warning("Plaid request failed (%s). Check outbound connectivity and TLS.", type(error).__name__)
+            raise PlaidFailure("PLAID_UNAVAILABLE", retryable=True) from None
+        try:
             payload = response.json()
-        except (requests.RequestException, ValueError):
+            if not isinstance(payload, dict):
+                raise ValueError
+        except ValueError:
+            LOG.warning("Plaid returned an unreadable response (HTTP %d).", response.status_code)
             raise PlaidFailure("PLAID_UNAVAILABLE", retryable=True) from None
         if not response.ok:
+            LOG.warning("Plaid request returned HTTP %d.", response.status_code)
             code = payload.get("error_code", "PLAID_ERROR")
             raise PlaidFailure(code, payload.get("request_id", ""),
                 response.status_code >= 500 or response.status_code == 429 or
@@ -189,6 +204,8 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         if isinstance(error, sqlite3.IntegrityError):
             return jsonify(error="A record with that identifier already exists, or is still in use."), 409
         # Never log the exception or request: either may contain credentials.
+        LOG.error("Admin request failed. %s", sqlite_error_detail(error) if isinstance(error, sqlite3.Error)
+                  else "Unexpected application error.")
         return jsonify(error="Operation failed. Check saved state before retrying; secrets were not logged."), 500
 
     def body():
@@ -706,7 +723,11 @@ def create_webhook(database=None, plaid=None):
                     outcome = "queued"
                 conn.execute("INSERT INTO receipts VALUES (?,?,?,?,?,?)", (digest, now, data["item_id"], event_type[:80], code[:100], outcome))
             return "", 200
-        except (PlaidFailure, sqlite3.Error):
+        except PlaidFailure:
+            LOG.warning("Webhook temporarily unavailable because Plaid verification failed upstream.")
+            return "", 503
+        except sqlite3.Error as error:
+            LOG.error("Webhook could not persist the delivery. %s", sqlite_error_detail(error))
             return "", 503
         except (ValueError, UnicodeError):
             return "", 400
@@ -716,6 +737,9 @@ def create_webhook(database=None, plaid=None):
     @app.errorhandler(Exception)
     def webhook_error(error):
         from werkzeug.exceptions import HTTPException
-        return "", error.code if isinstance(error, HTTPException) else 503
+        if isinstance(error, HTTPException):
+            return "", error.code
+        LOG.error("Webhook request failed unexpectedly.")
+        return "", 503
 
     return app
