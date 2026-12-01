@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timezone
 
 DEFAULT_FILENAME = "plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv"
-DEFAULT_CSV_TAG = "%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%"
+DEFAULT_CSV_TAG = "%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%"
 CONNECTION_EXPORT_FIELDS = ("account_aliases", "cursor_hash_override", "export_filename_template", "firefly_tag_templates")
 FIELDS = {"BANK_KEY", "BANK_NAME", "ACCOUNT_ID", "ACCOUNT_NAME", "ACCOUNT_ALIAS", "IMPORTER_PROFILE", "CURSOR_HASH", "DATE", "TIME", "BATCH_ID"}
 TOKEN = re.compile(r"%([A-Z][A-Z0-9_]*)%", re.IGNORECASE)
@@ -48,8 +48,8 @@ def template_values(bank, account_id, mapping, batch, cursor):
             "BATCH_ID": str(batch["id"] or "preview")}
 
 
-def expand_template(template, values):
-    return TOKEN.sub(lambda match: values[match[1].upper()], template).strip()
+def expand_template(template, values, *, pattern=TOKEN):
+    return pattern.sub(lambda match: values[match[1].upper()] if match[1] else "%", template).strip()
 
 
 def export_filename(template, values):
@@ -70,16 +70,17 @@ def firefly_tags(templates, values):
 
 def csv_import_tag(template, values):
     values = {**values, "TIME": values["TIME"].replace("-", ":")}
-    if template:
-        tag = CSV_TAG_TOKEN.sub(lambda match: values[match[1].upper()] if match[1] else "%", template).strip()
-        if not tag:
-            raise ValueError("The CSV import tag expands to an empty value.")
-        if len(tag) > 255:
-            raise ValueError("An expanded Firefly tag exceeds 255 characters. Shorten its template.")
-        return tag
-    # Leave room for the import marker and timestamp even with long display names.
-    fixed_length = len(expand_template(DEFAULT_CSV_TAG, {**values, "BANK_NAME": "", "ACCOUNT_NAME": ""}))
-    name_limit = 255 - fixed_length
-    bank = values["BANK_NAME"][:max(name_limit // 2, name_limit - len(values["ACCOUNT_NAME"]))]
-    account = values["ACCOUNT_NAME"][:name_limit - len(bank)]
-    return expand_template(DEFAULT_CSV_TAG, {**values, "BANK_NAME": bank, "ACCOUNT_NAME": account})
+    template = template or DEFAULT_CSV_TAG
+    if template == DEFAULT_CSV_TAG:
+        # Keep the importer placeholders intact even with long bank names and aliases.
+        fixed_length = len(expand_template(template, {**values, "BANK_NAME": "", "ACCOUNT_ALIAS": ""}, pattern=CSV_TAG_TOKEN))
+        name_limit = 255 - fixed_length
+        bank = values["BANK_NAME"][:max(name_limit // 2, name_limit - len(values["ACCOUNT_ALIAS"]))]
+        alias = values["ACCOUNT_ALIAS"][:name_limit - len(bank)]
+        values.update(BANK_NAME=bank, ACCOUNT_ALIAS=alias)
+    tag = expand_template(template, values, pattern=CSV_TAG_TOKEN)
+    if not tag:
+        raise ValueError("The CSV import tag expands to an empty value.")
+    if len(tag) > 255:
+        raise ValueError("An expanded Firefly tag exceeds 255 characters. Shorten its template.")
+    return tag

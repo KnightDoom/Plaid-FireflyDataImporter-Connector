@@ -202,9 +202,12 @@ and exporter add these columns to existing layouts without shifting other column
 
 Set **CSV import tag** on an account to customize `custom_tag` in the generated
 importer JSON. The default is
-`%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%`.
-The tag uses the export batch date and time in UTC. If the Firefly account name
-is unavailable, the tag uses the linked bank account name when available.
+`%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%`.
+The export directory, CSV filename format, and CSV import tag open with editable
+defaults. Clear a field and save the mappings to restore its default. If an
+account has no alias, the connector uses its Plaid account ID in the tag.
+The connector's `%DATE%` and `%TIME%` use the export batch timestamp in UTC.
+The default tag passes `%date%` and `%time%` through to Data Importer.
 Use `%%` for a literal percent sign. For example, `%BANK_NAME% import on %%date%%`
 expands the bank name and writes `%date%` into the JSON for Data Importer.
 

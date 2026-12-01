@@ -277,7 +277,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(sidecar["roles"], ["date_transaction", "amount", "external-id", "account-id", "_ignore"])
         self.assertEqual(sidecar["do_mapping"], [False] * 5)
         self.assertTrue(sidecar["add_import_tag"])
-        self.assertRegex(sidecar["custom_tag"], r"^Test Bank - Checking PLAID IMPORT on \d{4}-\d{2}-\d{2} @ \d{2}:\d{2}:\d{2}$")
+        self.assertEqual(sidecar["custom_tag"], "Test Bank-checking-plaid-di-import-%date%@%time%")
         self.assertEqual(self.db.profile("person-one")["config"]["importer_profiles"], IMPORTER)
         with files[0].open(newline="", encoding="utf-8") as handle:
             row = next(csv.DictReader(handle))

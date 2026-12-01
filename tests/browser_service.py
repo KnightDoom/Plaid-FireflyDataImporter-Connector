@@ -124,7 +124,7 @@ def main():
                 assert mock_json.value.suggested_filename == "mock-standard.json"
                 config = json.loads(Path(mock_json.value.path()).read_bytes())
                 assert config["version"] == 3 and config["file_name"] == "mock-standard.csv"
-                assert config["custom_tag"].startswith("Example Bank - Example Firefly Checking PLAID IMPORT on ")
+                assert config["custom_tag"] == "Example Bank-mock-account-plaid-di-import-%date%@%time%"
                 assert len(config["roles"]) == len(config["do_mapping"]) == len(headers)
                 assert config["roles"][fields.index("external_id")] == "external-id"
                 assert config["roles"][fields.index("firefly_account_id")] == "account-id"
@@ -184,8 +184,12 @@ def main():
                 page.get_by_role("combobox", name="Firefly asset account").select_option("7")
                 expect(page.locator("[data-firefly]")).to_have_value("7")
                 expect(page.locator("[data-firefly-name]")).to_have_value("Test Checking")
-                expect(page.get_by_label("CSV import tag")).to_have_attribute("placeholder", "%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%")
-                page.get_by_label("CSV import tag").fill("testing-%ACCOUNT_NAME%-%%date%%")
+                expect(page.get_by_label("Export directory")).to_have_value(str(Path("/exports").resolve() / "bank-one"))
+                expect(page.get_by_label("CSV filename format")).to_have_value("plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv")
+                tag = page.get_by_label("CSV import tag")
+                expect(tag).to_have_value("%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%")
+                tag.press("End")
+                tag.press_sequentially("-test")
                 expect(page.locator("[data-currency]")).to_have_value("CAD")
                 page.locator("[data-importer]").select_option("standard")
                 page.get_by_role("textbox", name="Account alias", exact=True).fill("Everyday")
@@ -216,6 +220,12 @@ def main():
                 expect(hint).to_be_visible()
                 sync.click()
                 expect(hint).to_be_hidden()
+                expect(page.locator("#status")).to_contain_text("Queued job")
+                notice = page.locator("#run-notice")
+                expect(notice).to_be_visible()
+                expect(notice).to_contain_text("Queued job")
+                page.get_by_role("button", name="Dismiss run notification").click()
+                expect(notice).to_be_hidden()
                 expect(page.locator("#status")).to_contain_text("Queued job")
                 worker.run_once()
                 card.locator("[data-importer-name]").fill("renamed-standard")
@@ -256,7 +266,7 @@ def main():
                 assert (account_dir / "Everyday-browser-hash.json").is_file()
                 exported_config = json.loads((account_dir / "Everyday-browser-hash.json").read_text())
                 assert exported_config["default_account"] == 7
-                assert exported_config["custom_tag"] == "testing-Test Checking-%date%"
+                assert exported_config["custom_tag"] == "Test Bank-Everyday-plaid-di-import-%date%@%time%-test"
                 with (account_dir / "Everyday-browser-hash.csv").open(newline="", encoding="utf-8-sig") as handle:
                     exported_row = next(csv.reader(handle, delimiter=";"))
                 assert exported_row[fields.index("firefly_account_id")] == "7"
@@ -313,6 +323,7 @@ def main():
                 page.once("dialog", lambda dialog: dialog.accept())
                 page.get_by_role("button", name="Replay from date", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("Queued recovery replay")
+                expect(notice).to_contain_text("Queued recovery replay")
                 plaid.updates.append(([TX], [], [], "synthetic-replay-cursor"))
                 live_hash = database.snapshot()["connections"][0]["cursor_hash"]
                 assert worker.run_once()

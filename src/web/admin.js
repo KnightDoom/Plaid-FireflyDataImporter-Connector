@@ -139,7 +139,8 @@ const importerFields = [
 const defaultImporterColumns = importerFields.map(([field, header]) =>
   field === "constant" ? {field, header, value:"Plaid connector"} : {field, header});
 const fireflyAccountFields = ["firefly_account_id", "firefly_account_name"];
-const defaultCsvTag = "%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%";
+const defaultCsvTag = "%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%";
+const defaultCsvFilename = "plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv";
 const fireflyDelimiters = {comma:",", semicolon:";", tab:"\t"};
 const fireflyDateTokens = {Y:"%Y", y:"%y", m:"%m", d:"%d", M:"%b", F:"%B", D:"%a", l:"%A", H:"%H", h:"%I", i:"%M", s:"%S", A:"%p", O:"%z"};
 const fireflyColumnRoles = {date:"date_transaction", authorized_date:"date_process", description:"description",
@@ -155,6 +156,20 @@ function status(text, error = false, code = "") {
   else output.textContent = text;
   output.classList.toggle("error", error);
 }
+let runNoticeTimer;
+function dismissRunNotice() {
+  clearTimeout(runNoticeTimer);
+  $("run-notice").hidden = true;
+  $("run-notice-text").textContent = "";
+}
+function queuedRunNotice(text) {
+  status(text);
+  clearTimeout(runNoticeTimer);
+  $("run-notice-text").textContent = text;
+  $("run-notice").hidden = false;
+  runNoticeTimer = setTimeout(dismissRunNotice, 10000);
+}
+$("dismiss-run-notice").onclick = dismissRunNotice;
 async function api(path, data, download = false) {
   const options = data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(data)};
   const response = await fetch(path, options);
@@ -169,6 +184,7 @@ async function api(path, data, download = false) {
 }
 function showLogin() {
   hideHelp();
+  dismissRunNotice();
   $("workspace").hidden = true; $("login-panel").hidden = false; $("logout").hidden = true;
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   $("import-password").value = ""; $("import-document").value = "";
@@ -299,7 +315,7 @@ async function downloadMockJson(card) {
     do_mapping:roles.map(() => false), mapping:{}, duplicate_detection_method:"classic",
     ignore_duplicate_lines:false, unique_column_index:0, unique_column_type:"note", pseudo_identifier:[],
     flow:"file", content_type:"csv", camt_type:"",
-    custom_tag:`Example Bank - Example Firefly Checking PLAID IMPORT on ${timestamp.slice(0, 10)} @ ${timestamp.slice(11, 19)}`,
+    custom_tag:"Example Bank-mock-account-plaid-di-import-%date%@%time%",
     file_name:`${filename}.csv`,
     identifier:"0", connection:"0", ignore_spectre_categories:false, grouped_transaction_handling:"",
     use_entire_opposing_address:false, map_all_data:true, pending_transactions:false, access_token:"",
@@ -536,10 +552,10 @@ function renderBanks() {
     const override = bank.config.cursor_hash_override || "";
     section.innerHTML = `<h3>${escape(bank.institution_name)} · ${escape(bank.key)}</h3><p class="help">${escape(bank.environment)} · Item ${escape(bank.item_id)} · <span class="status-label">${isErrorCode(bank.status) || bank.status === "needs_reauthorization" ? errorCodeMarkup(bank.status) : escape(bank.status)}</span></p>
       <label class="check"><input type="checkbox" data-enabled ${bank.enabled ? "checked" : ""}>Enable imports for this connection</label>
-      <label>Export directory (optional; must be beneath the server’s EXPORT_ROOT)<input data-destination value="${escape(bank.config.destination || "")}" placeholder="Default: /exports/${escape(bank.key)}/"></label>
+      <label>Export directory<input data-destination value="${escape(bank.config.destination || bank.default_export_directory)}" aria-description="Choose a directory beneath the server’s EXPORT_ROOT or clear the field to restore the default."></label>
       <details class="bank-delivery-settings"><summary>Export, tags &amp; recovery</summary>
         <div class="grid">
-          <label>CSV filename format<input data-filename-template maxlength="200" value="${escape(bank.config.export_filename_template || "")}" placeholder="plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv"></label>
+          <label>CSV filename format<input data-filename-template maxlength="200" value="${escape(bank.config.export_filename_template || defaultCsvFilename)}" aria-description="Edit the filename format or clear it to restore the default."></label>
           <label>Direct Firefly tags (one per line)<textarea data-tag-templates rows="2" spellcheck="false" placeholder="plaid-%ACCOUNT_ALIAS%${"\n"}import-%DATE%">${escape((bank.config.firefly_tag_templates || []).join("\n"))}</textarea></label>
         </div>
         <p class="help">Templates support <code>%BANK_NAME%</code>, <code>%ACCOUNT_NAME%</code>, <code>%DATE%</code>, <code>%TIME%</code>, <code>%CURSOR_HASH%</code>, <code>%IMPORTER_PROFILE%</code>, <code>%ACCOUNT_ALIAS%</code>, <code>%ACCOUNT_ID%</code>, <code>%BANK_KEY%</code> and <code>%BATCH_ID%</code>. Date and time use UTC.</p>
@@ -558,7 +574,7 @@ function renderBanks() {
             <input data-firefly-name maxlength="255" value="${escape(mapping.firefly_account_name || "")}" placeholder="Account name (optional)" aria-label="Firefly account name"></td>
           <td><input data-currency maxlength="3" value="${escape(mapping.currency || balance.iso_currency_code || "")}" aria-label="Currency"></td>
           <td><select data-importer aria-label="Importer profile"><option value="">None</option>${importerNames.map(name => `<option ${name === mapping.importer_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select>
-            <label>CSV import tag<input data-csv-custom-tag maxlength="255" autocomplete="off" value="${escape(mapping.csv_custom_tag || "")}" placeholder="${defaultCsvTag}" aria-description="Sets custom_tag in this account’s importer JSON. Leave blank for the default tag. Use %%date%% to pass %date% to Data Importer."></label></td>
+            <label>CSV import tag<input data-csv-custom-tag maxlength="255" autocomplete="off" value="${escape(mapping.csv_custom_tag || defaultCsvTag)}" aria-description="Edit the import tag template or clear it to restore the default. Use %%date%% to pass %date% to Data Importer."></label></td>
           <td><input type="checkbox" data-ignore ${ignored.includes(a.account_id) ? "checked" : ""} aria-label="Ignore this account"></td></tr>`;
       }).join("")}</tbody></table></div><div class="toolbar" data-actions></div>`;
     const toolbar = section.querySelector("[data-actions]");
@@ -580,7 +596,7 @@ function renderBanks() {
         : "This can recreate previously exported transactions. Review duplicate detection in Firefly Data Importer before processing the files.";
       if (!confirm(`Replay available transactions from ${start}?\n${warning}`)) return;
       const result = await api(path + "/action", {action:"replay",start_date:start});
-      status(`Queued recovery replay as job ${result.job_id}. See Activity & results for progress.`);
+      queuedRunNotice(`Queued recovery replay as job ${result.job_id}. See Activity & results for progress.`);
     });
     button("Save mappings", "Save account assignments, ignored accounts and connection settings. An enabled bank queues a sync.", async () => {
       const accounts = {}, ignore_accounts = [], account_aliases = Object.create(null);
@@ -595,18 +611,21 @@ function renderBanks() {
         const name = row.querySelector("[data-firefly-name]").value.trim();
         if (name) mapping.firefly_account_name = name;
         const importer = row.querySelector("[data-importer]").value; if (importer) mapping.importer_profile = importer;
-        const csvTag = row.querySelector("[data-csv-custom-tag]").value.trim(); if (csvTag) mapping.csv_custom_tag = csvTag;
+        const csvTag = row.querySelector("[data-csv-custom-tag]").value.trim();
+        if (csvTag && csvTag !== defaultCsvTag) mapping.csv_custom_tag = csvTag;
         accounts[id] = mapping;
       }
       const cursor_hash_override = overrideCheckbox.checked ? overrideField.value.trim() : "";
       if (overrideCheckbox.checked && !cursor_hash_override) throw Error("Enter a cursor hash override or clear the checkbox.");
+      const filename = section.querySelector("[data-filename-template]").value.trim();
+      const destination = section.querySelector("[data-destination]").value.trim();
       await api(path + "/configure", {accounts,ignore_accounts,account_aliases,cursor_hash_override,
-        export_filename_template:section.querySelector("[data-filename-template]").value.trim(),
+        export_filename_template:filename === defaultCsvFilename ? "" : filename,
         firefly_tag_templates:section.querySelector("[data-tag-templates]").value.split(/\r?\n/).map(tag => tag.trim()).filter(Boolean),
-        destination:section.querySelector("[data-destination]").value.trim(),enabled:section.querySelector("[data-enabled]").checked});
+        destination:destination === bank.default_export_directory ? "" : destination,enabled:section.querySelector("[data-enabled]").checked});
       status("Mappings saved. Enabled connections have queued work; refresh Activity for results."); await refresh();
     });
-    button("Sync now", "Queue a transaction pull for this bank. Live runs save the Plaid cursor when updates are staged. Dry runs preview changes.", async () => { const result = await api(path + "/action", {action:"sync"});status("Queued job " + result.job_id + ". Activity will show pull and account delivery outcomes."); });
+    button("Sync now", "Queue a transaction pull for this bank. Live runs save the Plaid cursor when updates are staged. Dry runs preview changes.", async () => { const result = await api(path + "/action", {action:"sync"});queuedRunNotice("Queued job " + result.job_id + ". Activity will show pull and account delivery outcomes."); });
     button("Refresh accounts", "Reload bank account details and cached balances. Use Sync now to pull transactions.", async () => { await api(path + "/action", {action:"accounts"});await refresh();status("Account metadata and cached balances refreshed."); });
     button("Live balance", "Request a fresh balance from Plaid. This call can be slow and is billed separately.", async () => {
       if (!confirm("Request a separately billed live balance refresh? This can take 30 seconds or more.")) return;
@@ -858,7 +877,13 @@ $("link-form").onsubmit = e => {e.preventDefault();action($("prepare-link"),asyn
 $("open-link").onclick = () => linkHandler?.open();
 $("cancel-link").onclick = () => action($("cancel-link"),async () => {if (link) await recordLink("EXIT");clearLink();await refresh();status("Prepared session closed.");});
 $("retry-link").onclick = finishLink;
-$("recover").onclick = () => action($("recover"),async () => {if (!confirm("Queue one recovery sync for each enabled bank?")) return;const result = await api("/api/recover",{});await refresh(false, {activityOnly:true});status("Queued recovery for " + result.queued + " connection(s).");});
+$("recover").onclick = () => action($("recover"), async () => {
+  if (!confirm("Queue one recovery sync for each enabled bank?")) return;
+  const result = await api("/api/recover", {});
+  await refresh(false, {activityOnly:true});
+  if (result.queued) queuedRunNotice(`Queued recovery for ${result.queued} connection(s).`);
+  else status("No enabled connections to queue.");
+});
 function clearImportReview() {
   reviewedImport = null;
   $("import-review").hidden = true;

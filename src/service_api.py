@@ -306,7 +306,11 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
 
     @app.get("/api/state")
     def state():
-        return jsonify(db.snapshot())
+        snapshot = db.snapshot()
+        export_root = Path(os.getenv("EXPORT_ROOT", "/exports")).resolve()
+        for connection in snapshot["connections"]:
+            connection["default_export_directory"] = str(export_root / connection["key"])
+        return jsonify(snapshot)
 
     @app.post("/api/importer-profiles/check")
     def check_importer_profiles():
