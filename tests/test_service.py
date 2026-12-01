@@ -30,7 +30,8 @@ from service_worker import Worker, CsvDeliveryStore
 BASE = "https://localhost"
 PASSWORD = "synthetic admin password only"
 PASSWORD_HASH = generate_password_hash(PASSWORD)
-IMPORTER = {"standard": {"importer_config": {"version": 3, "flow": "file", "content_type": "csv"},
+IMPORTER = {"standard": {"importer_config": {"version": 3, "flow": "file", "content_type": "csv",
+    "default_account": 99, "roles": ["date_transaction", "amount", "external-id"], "do_mapping": [False] * 3},
     "csv": {"columns": [{"header": "Date", "field": "date"}, {"header": "Amount", "field": "amount"}, {"header": "ID", "field": "external_id"}]}}}
 TX = {"transaction_id": "tx-1", "account_id": "checking", "date": "2026-11-01", "amount": 12.50,
     "name": "Test merchant", "merchant_name": "Test merchant", "pending": False, "iso_currency_code": "CAD"}
@@ -271,8 +272,16 @@ class ServiceTests(unittest.TestCase):
         worker.run_once()
         files = list((self.root / "exports").rglob("*.csv"))
         self.assertEqual(len(files), 1)
-        self.assertTrue(files[0].with_suffix(".json").exists())
-        self.assertIn("plaid:bank-one:tx-1", files[0].read_text())
+        sidecar = json.loads(files[0].with_suffix(".json").read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["default_account"], 7)
+        self.assertEqual(sidecar["roles"], ["date_transaction", "amount", "external-id", "account-id", "_ignore"])
+        self.assertEqual(sidecar["do_mapping"], [False] * 5)
+        self.assertEqual(self.db.profile("person-one")["config"]["importer_profiles"], IMPORTER)
+        with files[0].open(newline="", encoding="utf-8") as handle:
+            row = next(csv.DictReader(handle))
+        self.assertEqual(row["ID"], "plaid:bank-one:tx-1")
+        self.assertEqual(row["Firefly account ID"], "7")
+        self.assertEqual(row["Firefly account name"], "")
         snapshot = self.db.snapshot()
         self.assertTrue(any(row["status"] == "exported_awaiting_importer" for row in snapshot["account_runs"]))
         with Store(self.db.path) as store:
@@ -366,7 +375,9 @@ class ServiceTests(unittest.TestCase):
         written.json.return_value = {"data": {"id": "1"}}
         with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
             Worker(self.db, self.plaid, self.root / "exports").run_once()
-        tags = post.call_args.kwargs["json"]["transactions"][0]["tags"]
+        payload = post.call_args.kwargs["json"]["transactions"][0]
+        self.assertEqual(payload["source_id"], "7")
+        tags = payload["tags"]
         self.assertEqual(tags[:2], ["bank-Checking account", "batch-tag-hash"])
         self.assertEqual(len(tags), 3)
         self.assertRegex(tags[2], r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
@@ -578,7 +589,8 @@ class ServiceTests(unittest.TestCase):
             "mode": "importer", "dry_run": False, "importer_profiles": IMPORTER,
         }}).status_code, 200)
         self.assertEqual(self.post("/api/connections/second-bank/configure", {
-            "accounts": {"savings": {"firefly_account_id": 12, "currency": "USD", "importer_profile": "standard"}},
+            "accounts": {"savings": {"firefly_account_id": 12, "firefly_account_name": "USD Savings",
+                                    "currency": "USD", "importer_profile": "standard"}},
             "ignore_accounts": ["card"], "account_aliases": {"savings": "Reserve", "card": "Credit"},
             "export_filename_template": "%ACCOUNT_ALIAS%-%IMPORTER_PROFILE%-%CURSOR_HASH%",
         }).status_code, 200)
@@ -592,7 +604,11 @@ class ServiceTests(unittest.TestCase):
         balance = folder / "account_savings_Reserve" / "balance-history.txt"
         export = balance.parent / f"Reserve-standard-{cursor_hash('second-cursor')}.csv"
         with export.open(newline="", encoding="utf-8") as handle:
-            self.assertEqual(next(csv.DictReader(handle))["ID"], "plaid:second-bank:savings-tx")
+            row = next(csv.DictReader(handle))
+        self.assertEqual(row["ID"], "plaid:second-bank:savings-tx")
+        self.assertEqual(row["Firefly account ID"], "12")
+        self.assertEqual(row["Firefly account name"], "USD Savings")
+        self.assertEqual(json.loads(export.with_suffix(".json").read_text())["default_account"], 12)
         self.assertIn(cursor_hash("second-cursor"), balance.read_text(encoding="utf-8"))
         self.assertFalse(list((folder / "account_card_Credit").glob("*.csv")))
 

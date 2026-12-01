@@ -190,6 +190,14 @@ headers, connector fields and other CSV options too, use **Load profiles JSON**
 in the advanced editor with the full `IMPORTER_PROFILES_JSON` mapping. Save the
 connector profile and select it under **Accounts & mappings**.
 
+Choose a Firefly asset account or enter its numeric ID in **Accounts &
+mappings**. Direct deliveries use that ID as the withdrawal source or deposit
+destination. CSV exports include the mapped **Firefly account ID** and **Firefly
+account name** for every row. The ID is also the sidecar's default account and
+is assigned Firefly's `account-id` role. The account picker saves the name for
+the CSV, or you can supply it when entering an ID manually. Exports append these
+columns when an existing profile omits them, keeping the existing column positions.
+
 Use **Duplicate profile** to reuse a CSV layout and its Firefly configuration.
 Changing a column field refreshes its generated header and preserves custom
 headers. When you rename a saved importer profile in its card, **Save profile**

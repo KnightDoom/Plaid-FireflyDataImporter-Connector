@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -81,6 +82,30 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(output, same_output)
             self.assertEqual(len(list(Path(tmp).glob('*.csv'))), 1)
             self.assertEqual(len(list(Path(tmp).glob('*.json'))), 1)
+
+    def test_mapped_account_preserves_legacy_csv_order_and_disables_old_account_mapping(self):
+        profile = {**CHEQUING, 'importer_config': {
+            'version': 1, 'import-account': 9,
+            'column-roles': {'0': 'date_transaction', '1': 'account-id', '4': 'external-id'},
+            'column-do-mapping': {'1': True, '4': False},
+            'column-mapping-config': {'1': {'Example Shop': 9}},
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            exporter = CsvExporter({'bank': tmp}, {'chequing': profile})
+            output = exporter.write('bank', 'checking', [transaction('22.95')],
+                                    {'importer_profile': 'chequing', 'firefly_account_id': 7,
+                                     'firefly_account_name': 'Checking; Household'}, 'cursor-1')
+            sidecar = json.loads(output.with_suffix('.json').read_text())
+            self.assertEqual(sidecar['import-account'], 7)
+            self.assertEqual(sidecar['column-roles'],
+                             ['date_transaction', '_ignore', '_ignore', '_ignore', 'external-id', 'account-id', '_ignore'])
+            self.assertEqual(sidecar['column-do-mapping'], [False] * 7)
+            self.assertEqual(sidecar['column-mapping-config'], {})
+            with output.open(newline='', encoding='utf-8') as handle:
+                row = next(csv.DictReader(handle, delimiter=';'))
+            self.assertEqual(row['Plaid Ref'], 'plaid:bank:x1')
+            self.assertEqual(row['Firefly account ID'], '7')
+            self.assertEqual(row['Firefly account name'], 'Checking; Household')
 
     def test_balance_history_logs_when_destination_cannot_be_created(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -356,6 +356,7 @@ CSV_FIELDS = {
     "date", "authorized_date", "description", "name", "merchant_name", "original_description",
     "amount", "amount_absolute", "debit", "credit", "external_id", "currency_code",
     "account_id", "account_name", "transaction_id", "payment_channel", "check_number",
+    "firefly_account_id", "firefly_account_name",
     "constant", "blank",
 }
 
@@ -449,6 +450,8 @@ def csv_cell(field: dict[str, str], tx: dict[str, Any], account: dict[str, Any],
         return str(tx.get("iso_currency_code") or tx.get("_currency") or "")
     if key == "account_name":
         return str(account.get("name") or "")
+    if key in ("firefly_account_id", "firefly_account_name"):
+        return str(account.get(key) or "")
     if key == "constant":
         return field["value"]
     if key == "blank":
@@ -475,7 +478,8 @@ def render_mock_importer_csv(config: dict[str, Any]) -> bytes:
             ("-5678.90", "Example deposit", "other", ""),
         ], start=1)
     ]
-    return render_csv(rows, {"name": "Mock Checking"}, config)
+    return render_csv(rows, {"name": "Mock Checking", "firefly_account_id": 1,
+                             "firefly_account_name": "Example Firefly Checking"}, config)
 
 
 def render_csv(rows: list[dict[str, Any]], account: dict[str, Any], config: dict[str, Any]) -> bytes:
@@ -496,6 +500,55 @@ def log_export_error(output, stage, error):
     error_name = errno.errorcode.get(error.errno, type(error).__name__)
     EXPORT_LOG.error("%s failed while %s (%s). Check the configured export directory, volume permissions and disk space.",
                      output, stage, error_name)
+
+
+def importer_profile_for_account(profile, account):
+    account_id = account.get("firefly_account_id")
+    if not account_id:
+        return profile
+    columns = list(profile["csv"]["columns"])
+    fields = ("firefly_account_id", "firefly_account_name")
+    headers = {column["header"] for column in columns}
+    for field, label in zip(fields, ("Firefly account ID", "Firefly account name")):
+        if any(column["field"] == field for column in columns):
+            continue
+        header, suffix = label, 2
+        while header in headers:
+            header = f"{label} ({suffix})"
+            suffix += 1
+        headers.add(header)
+        columns.append({"field": field, "header": header})
+
+    config = dict(profile["importer_config"])
+    legacy = config.get("version") == 1
+    account_key, roles_key, flags_key, mapping_key = (
+        ("import-account", "column-roles", "column-do-mapping", "column-mapping-config") if legacy
+        else ("default_account", "roles", "do_mapping", "mapping")
+    )
+    config[account_key] = int(account_id)
+
+    def indexed(key):
+        values = config.get(key, {})
+        if isinstance(values, list):
+            return dict(enumerate(values))
+        if isinstance(values, dict) and all(str(index).isdecimal() for index in values):
+            return {int(index): value for index, value in values.items()}
+        raise SyncError(f"Invalid indexed Firefly configuration field: {key}")
+
+    roles, flags, mappings = (indexed(key) for key in (roles_key, flags_key, mapping_key))
+    id_index = next(i for i, column in enumerate(columns) if column["field"] == fields[0])
+    for index, column in enumerate(columns):
+        role = roles.get(index, "_ignore")
+        if column["field"] in fields or role == "account-id":
+            role = "account-id" if index == id_index else "_ignore"
+            flags[index] = False
+            mappings.pop(index, None)
+        roles[index] = role
+    config[roles_key] = [roles[index] for index in range(len(columns))]
+    config[flags_key] = [flags.get(index, False) for index in range(len(columns))]
+    if mapping_key in config:
+        config[mapping_key] = mappings
+    return {"csv": {**profile["csv"], "columns": columns}, "importer_config": config}
 
 
 class CsvExporter:
@@ -530,8 +583,8 @@ class CsvExporter:
         profile_name = account.get("importer_profile")
         if not profile_name or profile_name not in self.profiles:
             raise SyncError("A mapped Plaid account lacks a valid importer_profile; nothing exported")
-        profile = self.profiles[profile_name]
         try:
+            profile = importer_profile_for_account(self.profiles[profile_name], account)
             csv_bytes = render_importer_csv(rows, account, profile)
         except (SyncError, ValueError):
             EXPORT_LOG.error("CSV export could not format the batch. Check the profile’s encoding, date format and columns.")

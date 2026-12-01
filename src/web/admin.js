@@ -133,14 +133,16 @@ const importerFields = [
   ["amount", "Amount"], ["amount_absolute", "Absolute amount"], ["debit", "Debit"], ["credit", "Credit"],
   ["external_id", "External ID"], ["currency_code", "Currency code"], ["account_id", "Account ID"],
   ["account_name", "Account name"], ["transaction_id", "Transaction ID"], ["payment_channel", "Payment channel"],
-  ["check_number", "Check number"], ["constant", "Constant value"], ["blank", "Blank"]
+  ["check_number", "Check number"], ["constant", "Constant value"], ["blank", "Blank"],
+  ["firefly_account_id", "Firefly account ID"], ["firefly_account_name", "Firefly account name"]
 ];
 const defaultImporterColumns = importerFields.map(([field, header]) =>
   field === "constant" ? {field, header, value:"Plaid connector"} : {field, header});
 const fireflyDelimiters = {comma:",", semicolon:";", tab:"\t"};
 const fireflyDateTokens = {Y:"%Y", y:"%y", m:"%m", d:"%d", M:"%b", F:"%B", D:"%a", l:"%A", H:"%H", h:"%I", i:"%M", s:"%S", A:"%p", O:"%z"};
 const fireflyColumnRoles = {date:"date_transaction", authorized_date:"date_process", description:"description",
-  merchant_name:"internal_reference", external_id:"external-id", currency_code:"currency-code", transaction_id:"note"};
+  merchant_name:"internal_reference", external_id:"external-id", currency_code:"currency-code", transaction_id:"note",
+  firefly_account_id:"account-id"};
 function status(text, error = false, code = "") {
   const output = $("status");
   if (output.contains(helpTrigger)) hideHelp();
@@ -527,12 +529,14 @@ function renderBanks() {
         <label>Recovery start date<input data-replay-start type="date" value="${escape(profile.config.import_start_date || "")}"></label>
         <button type="button" class="secondary" data-replay aria-description="${profile.config.mode === "direct" ? "Restore missing Firefly transactions from this date, then catch up the bank’s regular sync cursor." : "Regenerate CSV exports from available history while keeping the bank’s regular sync cursor."}">Replay from date</button>
       </details>
-      <div class="scroll"><table><thead><tr><th>Account</th><th>Account alias</th><th>Cached balance</th><th>Firefly account ID</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
+      <div class="scroll"><table><thead><tr><th>Account</th><th>Account alias</th><th>Cached balance</th><th>Firefly asset account</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
         const mapping = mappings[a.account_id] || {}, balance = a.balances || {};
         return `<tr data-account="${escape(a.account_id)}"><td>${escape(a.name || "Account")} · ${escape(a.mask || "")}<br><code>${escape(a.account_id)}</code><br>${escape(a.type || "")} / ${escape(a.subtype || "")}</td>
           <td><input data-account-alias maxlength="80" value="${escape(bank.config.account_aliases?.[a.account_id] || "")}" aria-label="Account alias"></td>
           <td>${balance.current == null ? "Unavailable" : escape(balance.current)}</td>
-          <td><select data-firefly-picker aria-label="Firefly asset account" hidden></select><input data-firefly type="number" min="1" value="${escape(mapping.firefly_account_id)}" aria-label="Firefly account ID"></td>
+          <td><select data-firefly-picker aria-label="Firefly asset account" hidden></select>
+            <input data-firefly type="number" min="1" value="${escape(mapping.firefly_account_id)}" aria-label="Firefly account ID" aria-description="Routes direct imports and CSV imports to this Firefly asset account.">
+            <input data-firefly-name maxlength="255" value="${escape(mapping.firefly_account_name || "")}" placeholder="Account name (optional)" aria-label="Firefly account name"></td>
           <td><input data-currency maxlength="3" value="${escape(mapping.currency || balance.iso_currency_code || "")}" aria-label="Currency"></td>
           <td><select data-importer aria-label="Importer profile"><option value="">None</option>${importerNames.map(name => `<option ${name === mapping.importer_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select></td>
           <td><input type="checkbox" data-ignore ${ignored.includes(a.account_id) ? "checked" : ""} aria-label="Ignore this account"></td></tr>`;
@@ -568,6 +572,8 @@ function renderBanks() {
         const value = row.querySelector("[data-firefly]").value;
         if (!value) continue; // Unmapped remains visibly awaiting configuration.
         const mapping = {firefly_account_id:Number(value), currency:row.querySelector("[data-currency]").value.trim().toUpperCase()};
+        const name = row.querySelector("[data-firefly-name]").value.trim();
+        if (name) mapping.firefly_account_name = name;
         const importer = row.querySelector("[data-importer]").value; if (importer) mapping.importer_profile = importer;
         accounts[id] = mapping;
       }
@@ -593,11 +599,11 @@ function renderBanks() {
     }, true);
     $("banks").append(section);
   }
-  if (fireflyAccounts?.profile === selected) renderFireflyPickers(fireflyAccounts.accounts);
+  renderFireflyPickers(fireflyAccounts?.profile === selected ? fireflyAccounts.accounts : []);
 }
 function renderFireflyPickers(accounts) {
   for (const picker of $("banks").querySelectorAll("[data-firefly-picker]")) {
-    const row = picker.closest("tr"), id = row.querySelector("[data-firefly]");
+    const row = picker.closest("tr"), id = row.querySelector("[data-firefly]"), name = row.querySelector("[data-firefly-name]");
     picker.replaceChildren(new Option("Choose a Firefly asset account", ""), ...accounts.map(account =>
       new Option(`${account.name} · ${account.currency || "No currency"} (#${account.id})`, account.id)));
     picker.value = id.value;
@@ -607,14 +613,19 @@ function renderFireflyPickers(accounts) {
       const account = accounts.find(entry => entry.id === picker.value);
       if (!account) return;
       id.value = account.id;
+      name.value = account.name;
       if (/^[A-Z]{3}$/.test(account.currency)) row.querySelector("[data-currency]").value = account.currency;
     };
-    id.oninput = () => { picker.value = id.value; if (!picker.value) picker.selectedIndex = 0; };
+    id.oninput = () => {
+      picker.value = id.value;
+      if (!picker.value) picker.selectedIndex = 0;
+      name.value = accounts.find(account => account.id === id.value)?.name || "";
+    };
   }
 }
 function bankDrafts() {
   const drafts = [];
-  const attributes = ["data-firefly", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination",
+  const attributes = ["data-firefly", "data-firefly-name", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination",
     "data-account-alias", "data-override-hash", "data-cursor-override", "data-filename-template", "data-tag-templates", "data-replay-start"];
   for (const bank of $("banks").querySelectorAll("[data-bank]")) {
     for (const attribute of attributes) {

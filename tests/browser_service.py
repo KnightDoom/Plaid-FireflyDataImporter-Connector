@@ -114,6 +114,8 @@ def main():
                 headers, outflow, inflow = list(csv.reader(io.StringIO(mock_bytes.decode("utf-8-sig"))))
                 assert len(headers) == len(set(headers)) == len(outflow) == len(inflow) == len(CSV_FIELDS)
                 assert (outflow[fields.index("amount")], inflow[fields.index("amount")]) == ("-1234.56", "5678.90")
+                assert outflow[fields.index("firefly_account_id")] == "1"
+                assert outflow[fields.index("firefly_account_name")] == "Example Firefly Checking"
                 with page.expect_download() as mock_json:
                     card.get_by_role("button", name="Download mock JSON").click()
                 assert mock_json.value.suggested_filename == "mock-standard.json"
@@ -121,6 +123,7 @@ def main():
                 assert config["version"] == 3 and config["file_name"] == "mock-standard.csv"
                 assert len(config["roles"]) == len(config["do_mapping"]) == len(headers)
                 assert config["roles"][fields.index("external_id")] == "external-id"
+                assert config["roles"][fields.index("firefly_account_id")] == "account-id"
                 assert config["roles"][fields.index("amount")] == "amount"
                 assert config["roles"][fields.index("debit")] == "_ignore"
                 card.locator("[data-amount-sign]").select_option("absolute")
@@ -176,6 +179,7 @@ def main():
                 expect(page.locator("#status")).to_contain_text("Loaded 2 Firefly asset account")
                 page.get_by_role("combobox", name="Firefly asset account").select_option("7")
                 expect(page.locator("[data-firefly]")).to_have_value("7")
+                expect(page.locator("[data-firefly-name]")).to_have_value("Test Checking")
                 expect(page.locator("[data-currency]")).to_have_value("CAD")
                 page.locator("[data-importer]").select_option("standard")
                 page.get_by_role("textbox", name="Account alias", exact=True).fill("Everyday")
@@ -244,6 +248,12 @@ def main():
                 account_dir = root / "exports" / "bank-one" / "account_checking_Everyday"
                 assert (account_dir / "Everyday-browser-hash.csv").is_file()
                 assert (account_dir / "Everyday-browser-hash.json").is_file()
+                exported_config = json.loads((account_dir / "Everyday-browser-hash.json").read_text())
+                assert exported_config["default_account"] == 7
+                with (account_dir / "Everyday-browser-hash.csv").open(newline="", encoding="utf-8-sig") as handle:
+                    exported_row = next(csv.reader(handle, delimiter=";"))
+                assert exported_row[fields.index("firefly_account_id")] == "7"
+                assert exported_row[fields.index("firefly_account_name")] == "Test Checking"
                 assert "browser-hash" in (account_dir / "balance-history.txt").read_text(encoding="utf-8")
                 page.get_by_text("Debug log & state export", exact=True).click()
                 assert "Check configuration: completed" in page.locator("#debug-log").input_value()

@@ -140,6 +140,9 @@ def validate_mapping(config, metadata):
             raise ValueError("Mapped accounts need a positive Firefly account ID.")
         if not re.fullmatch(r"[A-Z]{3}", mapping.get("currency", "")):
             raise ValueError("Mapped accounts need a three-letter ISO currency.")
+        name = mapping.get("firefly_account_name", "")
+        if not isinstance(name, str) or (name and (len(name) > 255 or not name.isprintable())):
+            raise ValueError("Firefly account names must contain up to 255 printable characters.")
         if mapping.get("importer_profile"):
             identifier(mapping["importer_profile"])
     aliases = config.get("account_aliases", {})
