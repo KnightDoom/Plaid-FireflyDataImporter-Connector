@@ -143,6 +143,8 @@ def validate_mapping(config, metadata):
         name = mapping.get("firefly_account_name", "")
         if not isinstance(name, str) or (name and (len(name) > 255 or not name.isprintable())):
             raise ValueError("Firefly account names must contain up to 255 printable characters.")
+        if "csv_custom_tag" in mapping and mapping["csv_custom_tag"] != "":
+            validate_template(mapping["csv_custom_tag"], escape_percent=True)
         if mapping.get("importer_profile"):
             identifier(mapping["importer_profile"])
     aliases = config.get("account_aliases", {})

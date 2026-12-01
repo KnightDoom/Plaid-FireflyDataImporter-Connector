@@ -91,6 +91,9 @@ def main():
                 expect(page.locator(".importer-card")).to_have_count(0)
                 page.get_by_role("button", name="Load profiles JSON").click()
                 expect(page.locator(".importer-card [data-importer-name]")).to_have_value("standard")
+                expect(page.locator(".importer-card [data-importer-column]")).to_have_count(5)
+                upgraded = json.loads(page.locator(".importer-card [data-importer-config]").input_value())
+                assert upgraded["roles"] == ["date_transaction", "amount", "external-id", "account-id", "_ignore"]
                 page.get_by_role("button", name="Check profiles JSON").click()
                 expect(page.locator("#status")).to_contain_text("matches the profile cards")
                 advanced.click()
@@ -121,6 +124,7 @@ def main():
                 assert mock_json.value.suggested_filename == "mock-standard.json"
                 config = json.loads(Path(mock_json.value.path()).read_bytes())
                 assert config["version"] == 3 and config["file_name"] == "mock-standard.csv"
+                assert config["custom_tag"].startswith("Example Bank - Example Firefly Checking PLAID IMPORT on ")
                 assert len(config["roles"]) == len(config["do_mapping"]) == len(headers)
                 assert config["roles"][fields.index("external_id")] == "external-id"
                 assert config["roles"][fields.index("firefly_account_id")] == "account-id"
@@ -180,6 +184,8 @@ def main():
                 page.get_by_role("combobox", name="Firefly asset account").select_option("7")
                 expect(page.locator("[data-firefly]")).to_have_value("7")
                 expect(page.locator("[data-firefly-name]")).to_have_value("Test Checking")
+                expect(page.get_by_label("CSV import tag")).to_have_attribute("placeholder", "%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%")
+                page.get_by_label("CSV import tag").fill("testing-%ACCOUNT_NAME%-%%date%%")
                 expect(page.locator("[data-currency]")).to_have_value("CAD")
                 page.locator("[data-importer]").select_option("standard")
                 page.get_by_role("textbox", name="Account alias", exact=True).fill("Everyday")
@@ -250,6 +256,7 @@ def main():
                 assert (account_dir / "Everyday-browser-hash.json").is_file()
                 exported_config = json.loads((account_dir / "Everyday-browser-hash.json").read_text())
                 assert exported_config["default_account"] == 7
+                assert exported_config["custom_tag"] == "testing-Test Checking-%date%"
                 with (account_dir / "Everyday-browser-hash.csv").open(newline="", encoding="utf-8-sig") as handle:
                     exported_row = next(csv.reader(handle, delimiter=";"))
                 assert exported_row[fields.index("firefly_account_id")] == "7"

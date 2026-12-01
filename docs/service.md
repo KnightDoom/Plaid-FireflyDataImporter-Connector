@@ -195,8 +195,18 @@ mappings**. Direct deliveries use that ID as the withdrawal source or deposit
 destination. CSV exports include the mapped **Firefly account ID** and **Firefly
 account name** for every row. The ID is also the sidecar's default account and
 is assigned Firefly's `account-id` role. The account picker saves the name for
-the CSV, or you can supply it when entering an ID manually. Exports append these
-columns when an existing profile omits them, keeping the existing column positions.
+the CSV, or you can supply it when entering an ID manually. For ID-only
+mappings, the worker also looks up the name when Firefly credentials are
+configured. The ID can route the import if the name is unavailable. The editor
+and exporter add these columns to existing layouts without shifting other columns.
+
+Set **CSV import tag** on an account to customize `custom_tag` in the generated
+importer JSON. The default is
+`%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%`.
+The tag uses the export batch date and time in UTC. If the Firefly account name
+is unavailable, the tag uses the linked bank account name when available.
+Use `%%` for a literal percent sign. For example, `%BANK_NAME% import on %%date%%`
+expands the bank name and writes `%date%` into the JSON for Data Importer.
 
 Use **Duplicate profile** to reuse a CSV layout and its Firefly configuration.
 Changing a column field refreshes its generated header and preserves custom

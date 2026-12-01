@@ -138,6 +138,8 @@ const importerFields = [
 ];
 const defaultImporterColumns = importerFields.map(([field, header]) =>
   field === "constant" ? {field, header, value:"Plaid connector"} : {field, header});
+const fireflyAccountFields = ["firefly_account_id", "firefly_account_name"];
+const defaultCsvTag = "%BANK_NAME% - %ACCOUNT_NAME% PLAID IMPORT on %DATE% @ %TIME%";
 const fireflyDelimiters = {comma:",", semicolon:";", tab:"\t"};
 const fireflyDateTokens = {Y:"%Y", y:"%y", m:"%m", d:"%d", M:"%b", F:"%B", D:"%a", l:"%A", H:"%H", h:"%I", i:"%M", s:"%S", A:"%p", O:"%z"};
 const fireflyColumnRoles = {date:"date_transaction", authorized_date:"date_process", description:"description",
@@ -215,6 +217,13 @@ function importerDefaults() {
     thousands_separator:"", amount_sign:"inflow_positive", line_ending:"crlf", include_header:true,
     columns:defaultImporterColumns.map(column => ({...column}))}};
 }
+function withAccountColumnRoles(config, columns) {
+  const roles = config.roles, count = roles && typeof roles === "object" ? Object.keys(roles).length : 0;
+  if (!count || count >= columns.length || columns.slice(0, count).some((_, i) => typeof roles[i] !== "string") ||
+      columns.slice(count).some(column => !fireflyAccountFields.includes(column.field))) return config;
+  return {...config, roles:columns.map((column, i) => i < count ? roles[i] : fireflyColumnRoles[column.field] || "_ignore"),
+    do_mapping:{...config.do_mapping, ...Object.fromEntries(columns.slice(count).map((_, i) => [count + i, false]))}};
+}
 function importerCardColumns(card) {
   return Array.from(card.querySelectorAll("[data-importer-column]")).map(row => {
     const column = {...JSON.parse(row.dataset.columnExtras), header:row.querySelector("[data-column-header]").value,
@@ -282,13 +291,16 @@ async function downloadMockJson(card) {
   const delimiter = Object.keys(fireflyDelimiters).find(key => fireflyDelimiters[key] === csv.delimiter);
   if (!delimiter) throw Error("Firefly configuration supports comma, semicolon and tab delimiters.");
   const roles = suggestedFireflyRoles(csv);
+  const timestamp = new Date().toISOString();
   const configuration = {
-    version:3, source:"plaid-firefly-connector-mock", created_at:new Date().toISOString(),
+    version:3, source:"plaid-firefly-connector-mock", created_at:timestamp,
     date:fireflyDateFormat(csv.date_format), default_account:1, delimiter, headers:csv.include_header,
     rules:true, webhooks:true, skip_form:false, add_import_tag:true, roles,
     do_mapping:roles.map(() => false), mapping:{}, duplicate_detection_method:"classic",
     ignore_duplicate_lines:false, unique_column_index:0, unique_column_type:"note", pseudo_identifier:[],
-    flow:"file", content_type:"csv", camt_type:"", custom_tag:"", file_name:`${filename}.csv`,
+    flow:"file", content_type:"csv", camt_type:"",
+    custom_tag:`Example Bank - Example Firefly Checking PLAID IMPORT on ${timestamp.slice(0, 10)} @ ${timestamp.slice(11, 19)}`,
+    file_name:`${filename}.csv`,
     identifier:"0", connection:"0", ignore_spectre_categories:false, grouped_transaction_handling:"",
     use_entire_opposing_address:false, map_all_data:true, pending_transactions:false, access_token:"",
     accounts:{}, new_accounts:[], date_range:"", date_range_number:30, date_range_unit:"d",
@@ -306,8 +318,15 @@ function importerExtras(profile, keys) {
 }
 function importerCard(card, name, profile = importerDefaults(), originalName = "") {
   const csv = profile.csv || {};
-  const columns = Array.isArray(csv.columns) && csv.columns.length ? csv.columns : defaultImporterColumns;
-  const config = profile.importer_config && typeof profile.importer_config === "object" ? profile.importer_config : {};
+  const columns = Array.isArray(csv.columns) && csv.columns.length ? [...csv.columns] : [...defaultImporterColumns];
+  for (const field of fireflyAccountFields) {
+    if (columns.some(column => column.field === field)) continue;
+    const label = importerHeader(field);
+    let header = label;
+    for (let suffix = 2; columns.some(column => column.header === header); suffix++) header = `${label} (${suffix})`;
+    columns.push({field, header});
+  }
+  const config = withAccountColumnRoles(profile.importer_config || {}, columns);
   const profileExtras = importerExtras(profile, ["importer_config", "csv"]);
   const csvExtras = importerExtras(csv, ["date_format", "delimiter", "encoding", "decimal_separator", "thousands_separator", "amount_sign", "line_ending", "include_header", "columns"]);
   card.className = "importer-card";
@@ -356,7 +375,7 @@ function checkFireflyConfig(card, load) {
   const input = card.querySelector("[data-importer-config]");
   const result = card.querySelector("[data-config-result]");
   try {
-    const config = parseImporterConfig(input.value);
+    const config = withAccountColumnRoles(parseImporterConfig(input.value), importerCardColumns(card));
     if (![1,2,3].includes(config.version) || config.flow !== "file" || (config.content_type ?? "csv") !== "csv") {
       throw Error("Choose a Firefly Data Importer configuration for a CSV file.");
     }
@@ -523,7 +542,7 @@ function renderBanks() {
           <label>CSV filename format<input data-filename-template maxlength="200" value="${escape(bank.config.export_filename_template || "")}" placeholder="plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv"></label>
           <label>Direct Firefly tags (one per line)<textarea data-tag-templates rows="2" spellcheck="false" placeholder="plaid-%ACCOUNT_ALIAS%${"\n"}import-%DATE%">${escape((bank.config.firefly_tag_templates || []).join("\n"))}</textarea></label>
         </div>
-        <p class="help">Use <code>%DATE%</code>, <code>%TIME%</code>, <code>%CURSOR_HASH%</code>, <code>%IMPORTER_PROFILE%</code>, <code>%ACCOUNT_ALIAS%</code>, <code>%ACCOUNT_ID%</code>, <code>%BANK_KEY%</code> and <code>%BATCH_ID%</code>. Date and time use UTC.</p>
+        <p class="help">Templates support <code>%BANK_NAME%</code>, <code>%ACCOUNT_NAME%</code>, <code>%DATE%</code>, <code>%TIME%</code>, <code>%CURSOR_HASH%</code>, <code>%IMPORTER_PROFILE%</code>, <code>%ACCOUNT_ALIAS%</code>, <code>%ACCOUNT_ID%</code>, <code>%BANK_KEY%</code> and <code>%BATCH_ID%</code>. Date and time use UTC.</p>
         <label class="check"><input type="checkbox" data-override-hash${override ? " checked" : ""}>Override cursor hash in exports and tags</label>
         <label data-cursor-override-field${override ? "" : " hidden"}>Cursor hash override<input data-cursor-override maxlength="64" spellcheck="false" value="${escape(override || bank.cursor_hash || "")}"><span class="help">Current derived hash: ${escape(bank.cursor_hash || "Unavailable until the first live sync")}. Plaid’s saved sync cursor stays in place.</span></label>
         <label>Recovery start date<input data-replay-start type="date" value="${escape(profile.config.import_start_date || "")}"></label>
@@ -538,7 +557,8 @@ function renderBanks() {
             <input data-firefly type="number" min="1" value="${escape(mapping.firefly_account_id)}" aria-label="Firefly account ID" aria-description="Routes direct imports and CSV imports to this Firefly asset account.">
             <input data-firefly-name maxlength="255" value="${escape(mapping.firefly_account_name || "")}" placeholder="Account name (optional)" aria-label="Firefly account name"></td>
           <td><input data-currency maxlength="3" value="${escape(mapping.currency || balance.iso_currency_code || "")}" aria-label="Currency"></td>
-          <td><select data-importer aria-label="Importer profile"><option value="">None</option>${importerNames.map(name => `<option ${name === mapping.importer_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select></td>
+          <td><select data-importer aria-label="Importer profile"><option value="">None</option>${importerNames.map(name => `<option ${name === mapping.importer_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select>
+            <label>CSV import tag<input data-csv-custom-tag maxlength="255" autocomplete="off" value="${escape(mapping.csv_custom_tag || "")}" placeholder="${defaultCsvTag}" aria-description="Sets custom_tag in this account’s importer JSON. Leave blank for the default tag. Use %%date%% to pass %date% to Data Importer."></label></td>
           <td><input type="checkbox" data-ignore ${ignored.includes(a.account_id) ? "checked" : ""} aria-label="Ignore this account"></td></tr>`;
       }).join("")}</tbody></table></div><div class="toolbar" data-actions></div>`;
     const toolbar = section.querySelector("[data-actions]");
@@ -575,6 +595,7 @@ function renderBanks() {
         const name = row.querySelector("[data-firefly-name]").value.trim();
         if (name) mapping.firefly_account_name = name;
         const importer = row.querySelector("[data-importer]").value; if (importer) mapping.importer_profile = importer;
+        const csvTag = row.querySelector("[data-csv-custom-tag]").value.trim(); if (csvTag) mapping.csv_custom_tag = csvTag;
         accounts[id] = mapping;
       }
       const cursor_hash_override = overrideCheckbox.checked ? overrideField.value.trim() : "";
@@ -608,6 +629,7 @@ function renderFireflyPickers(accounts) {
       new Option(`${account.name} · ${account.currency || "No currency"} (#${account.id})`, account.id)));
     picker.value = id.value;
     if (!picker.value) picker.selectedIndex = 0;
+    if (!name.value && picker.value) name.value = accounts.find(account => account.id === picker.value).name;
     picker.hidden = accounts.length === 0;
     picker.onchange = () => {
       const account = accounts.find(entry => entry.id === picker.value);
@@ -625,7 +647,7 @@ function renderFireflyPickers(accounts) {
 }
 function bankDrafts() {
   const drafts = [];
-  const attributes = ["data-firefly", "data-firefly-name", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination",
+  const attributes = ["data-firefly", "data-firefly-name", "data-csv-custom-tag", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination",
     "data-account-alias", "data-override-hash", "data-cursor-override", "data-filename-template", "data-tag-templates", "data-replay-start"];
   for (const bank of $("banks").querySelectorAll("[data-bank]")) {
     for (const attribute of attributes) {

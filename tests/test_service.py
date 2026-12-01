@@ -276,6 +276,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(sidecar["default_account"], 7)
         self.assertEqual(sidecar["roles"], ["date_transaction", "amount", "external-id", "account-id", "_ignore"])
         self.assertEqual(sidecar["do_mapping"], [False] * 5)
+        self.assertTrue(sidecar["add_import_tag"])
+        self.assertRegex(sidecar["custom_tag"], r"^Test Bank - Checking PLAID IMPORT on \d{4}-\d{2}-\d{2} @ \d{2}:\d{2}:\d{2}$")
         self.assertEqual(self.db.profile("person-one")["config"]["importer_profiles"], IMPORTER)
         with files[0].open(newline="", encoding="utf-8") as handle:
             row = next(csv.DictReader(handle))
@@ -286,6 +288,37 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(any(row["status"] == "exported_awaiting_importer" for row in snapshot["account_runs"]))
         with Store(self.db.path) as store:
             self.assertEqual(store.seen("plaid:bank-one:tx-1")[1], "exported")
+
+    def test_csv_fills_firefly_name_by_id_and_renders_account_tag(self):
+        self.setup_bank()
+        self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": {
+            "mode": "importer", "dry_run": False, "importer_profiles": IMPORTER,
+            "firefly_url": "http://firefly.test", "firefly_token": "synthetic-token",
+        }}).status_code, 200)
+        account = {"firefly_account_id": 7, "currency": "CAD", "importer_profile": "standard"}
+        configure = "/api/connections/bank-one/configure"
+        self.assertEqual(self.post(configure, {"accounts": {"checking": {
+            **account, "csv_custom_tag": "%NO_SUCH_FIELD%",
+        }}}).status_code, 400)
+        self.assertEqual(self.post(configure, {"accounts": {"checking": {
+            **account, "csv_custom_tag": "%BANK_NAME% / %ACCOUNT_NAME% / %ACCOUNT_ID% @ %TIME% / %%date%% / %%importer_field%% / 100%%",
+        }}}).status_code, 200)
+        response = Mock(status_code=200)
+        response.json.return_value = {"data": [{"id": "7", "attributes": {
+            "name": "Firefly Household", "currency_code": "CAD",
+        }}]}
+        with patch("requests.Session.get", return_value=response) as get:
+            Worker(self.db, self.plaid, self.root / "exports").run_once()
+        get.assert_called_once()
+        export, = (self.root / "exports").rglob("*.csv")
+        with export.open(newline="", encoding="utf-8") as handle:
+            row = next(csv.DictReader(handle))
+        self.assertEqual(row["Firefly account ID"], "7")
+        self.assertEqual(row["Firefly account name"], "Firefly Household")
+        sidecar = json.loads(export.with_suffix(".json").read_text())
+        self.assertTrue(sidecar["add_import_tag"])
+        self.assertRegex(sidecar["custom_tag"],
+                         r"^Test Bank / Firefly Household / checking @ \d{2}:\d{2}:\d{2} / %date% / %importer_field% / 100%$")
 
     def test_delivery_failure_preserves_staged_batch_for_retry(self):
         self.setup_bank()

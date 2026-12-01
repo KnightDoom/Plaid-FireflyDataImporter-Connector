@@ -13,7 +13,7 @@ from pathlib import Path
 
 import requests
 
-from export_format import DEFAULT_FILENAME, account_folder, export_filename, firefly_tags, template_values
+from export_format import DEFAULT_FILENAME, account_folder, csv_import_tag, export_filename, firefly_tags, template_values
 from plaid_firefly import BalanceHistoryExporter, CsvExporter, Firefly, Store, SyncError, external_id, process_item
 from service_api import HOSTS, PlaidClient, PlaidFailure, account_metadata
 from service_store import Database, setting, sqlite_error_detail
@@ -217,6 +217,7 @@ class Worker:
         destination = self.export_destination(connection, run_id)
         account_metadata_by_id = {account["account_id"]: account for account in connection["metadata"]}
         aliases = connection["config"].get("account_aliases", {})
+        firefly_account_names = None
         pulled_at = datetime.fromtimestamp(batch["created"], timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         with self.db.connect() as conn:
             artifacts = {row["account_id"]: row for row in conn.execute("SELECT * FROM batch_exports WHERE batch_id=?", (batch["id"],))}
@@ -251,18 +252,36 @@ class Worker:
                     exporter = None
                     if mode == "importer":
                         try:
+                            if (not dry_run and not mapping.get("firefly_account_name") and (local[0] or local[1])
+                                    and profile.get("firefly_url") and profile.get("firefly_token")):
+                                if firefly_account_names is None:
+                                    firefly_account_names = {}
+                                    with requests.Session() as session:
+                                        try:
+                                            accounts = Firefly(session, profile["firefly_url"], profile["firefly_token"]).asset_accounts()
+                                            firefly_account_names = {account["id"]: account["name"] for account in accounts}
+                                        except SyncError:
+                                            LOG.warning("Run %d could not look up the Firefly account names for CSV export.", run_id)
+                                name = firefly_account_names.get(str(mapping.get("firefly_account_id")))
+                                if name:
+                                    mapping = {**mapping, "firefly_account_name": name}
+                            values["ACCOUNT_NAME"] = (mapping.get("firefly_account_name")
+                                or account_metadata_by_id.get(account_id, {}).get("name")
+                                or aliases.get(account_id) or account_id)
                             filename = export_filename(connection["config"].get("export_filename_template", DEFAULT_FILENAME), values)
+                            custom_tag = csv_import_tag(mapping.get("csv_custom_tag"), values)
                             def reserve_output():
                                 return self.reserve_export(batch["id"], account_id, account_dir, filename, values["CURSOR_HASH"])
                             def before_publish():
                                 guard()
                                 self.mark_export_publishing(batch["id"], account_id)
                             exporter = CsvExporter({connection["key"]: str(destination)}, profile.get("importer_profiles", {}),
-                                                   reserve_output=reserve_output, before_publish=before_publish)
+                                                   reserve_output=reserve_output, before_publish=before_publish,
+                                                   custom_tag=custom_tag)
                             if mapping.get("importer_profile") not in exporter.profiles:
                                 raise ValueError()
                         except (SyncError, ValueError):
-                            LOG.warning("Run %d cannot export CSV. Check the assigned importer profile and its configuration.", run_id)
+                            LOG.warning("Run %d cannot export CSV. Check the importer profile, filename and CSV import tag.", run_id)
                             raise SyncError("PROFILE_INCOMPLETE") from None
                     elif not profile.get("firefly_url") or not profile.get("firefly_token"):
                         LOG.warning("Run %d cannot deliver to Firefly. Save the Firefly URL and API token in the profile.", run_id)

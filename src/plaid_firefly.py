@@ -552,7 +552,8 @@ def importer_profile_for_account(profile, account):
 
 
 class CsvExporter:
-    def __init__(self, destinations: dict[str, str], profiles: dict[str, dict], *, reserve_output=None, before_publish=None):
+    def __init__(self, destinations: dict[str, str], profiles: dict[str, dict], *, reserve_output=None, before_publish=None,
+                 custom_tag=None):
         if not isinstance(destinations, dict) or not destinations:
             raise SyncError("IMPORTER_DESTINATIONS_JSON must be a nonempty bank-to-directory mapping")
         self.destinations: dict[str, Path] = {}
@@ -572,6 +573,7 @@ class CsvExporter:
         self.profiles = profiles
         self.reserve_output = reserve_output
         self.before_publish = before_publish
+        self.custom_tag = custom_tag
         self.last_output = None
         self.row_count = 0
 
@@ -604,8 +606,11 @@ class CsvExporter:
         try:
             destination.mkdir(parents=True, exist_ok=True)
             stage = "writing the Firefly configuration JSON"
+            importer_config = profile["importer_config"]
+            if self.custom_tag:
+                importer_config = {**importer_config, "custom_tag": self.custom_tag, "add_import_tag": True}
             temporary_config.write_text(
-                json.dumps(profile["importer_config"], sort_keys=True),
+                json.dumps(importer_config, sort_keys=True),
                 encoding="utf-8",
             )
             stage = "writing the temporary CSV"
