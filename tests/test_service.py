@@ -1,4 +1,5 @@
 """Service integration tests with synthetic Plaid data and real signatures/SQLite."""
+import csv
 import errno
 import hashlib
 import json
@@ -20,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from werkzeug.security import generate_password_hash
 
 from plaid_firefly import Firefly, Store, SyncError
+from export_format import cursor_hash
 from service_api import create_admin, create_webhook, WebhookVerifier, PlaidClient, PlaidFailure
 from service_migrate import import_document, encrypt_export, decrypt_export
 from service_store import Database
@@ -304,6 +306,71 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.db.snapshot()["runs"][0]["status"], "dry_run")
         self.assertFalse((self.root / "exports").exists())
 
+    def test_custom_csv_replay_preserves_cursor_and_records_each_batch_hash(self):
+        self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        mapping = {"checking": {"firefly_account_id": 7, "currency": "CAD", "importer_profile": "standard"}}
+        options = {"accounts": mapping, "account_aliases": {"checking": "Everyday"},
+                   "cursor_hash_override": "recovered-hash", "export_filename_template": "%ACCOUNT_ALIAS%-%ACCOUNT_ID%-%CURSOR_HASH%.csv"}
+        configure = "/api/connections/bank-one/configure"
+        self.assertEqual(self.post(configure, {**options, "export_filename_template": "../%ACCOUNT_ALIAS%"}).status_code, 400)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE connections SET metadata=? WHERE key='bank-one'", (self.db.encrypt([
+                {"account_id": "checking"}, {"account_id": "savings"}]),))
+        duplicate = self.post(configure, {**options, "account_aliases": {"checking": "Everyday", "savings": "everyday"}})
+        self.assertEqual(duplicate.status_code, 400)
+        with self.assertLogs("connector.export", level="ERROR"):
+            with patch("plaid_firefly.Path.write_text", side_effect=PermissionError(errno.EACCES, "synthetic fs denial")):
+                worker.run_once()
+        self.assertEqual(self.post(configure, options).status_code, 200)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE jobs SET available=0")
+        worker.run_once()
+        folder = self.root / "exports" / "bank-one" / "account_checking_Everyday"
+        csv_file = folder / "Everyday-checking-recovered-hash.csv"
+        self.assertTrue(csv_file.exists())
+        self.assertTrue(csv_file.with_suffix(".json").exists())
+        self.assertEqual(self.db.snapshot()["connections"][0]["cursor_hash"], cursor_hash("cursor-1"))
+
+        older = {**TX, "transaction_id": "older", "date": "1999-12-31"}
+        removed = {**TX, "transaction_id": "removed"}
+        self.plaid.updates = [([TX, older, removed], [], [{"transaction_id": "removed"}], "replay-cursor")]
+        replay = self.post("/api/connections/bank-one/action", {"action": "replay", "start_date": "2000-01-01"})
+        self.assertEqual(replay.status_code, 200, replay.json)
+        self.db.enqueue("bank-one", "webhook_SYNC_UPDATES_AVAILABLE")
+        worker.run_once()
+        self.assertIsNone(self.plaid.fetches[-1])
+        self.assertEqual(self.db.snapshot()["jobs"][0]["trigger"], "coalesced_webhook")
+        with Store(self.db.path) as store:
+            self.assertEqual(store.cursor("bank-one"), "cursor-1")
+            hashes = store.db.execute("SELECT cursor_hash FROM balance_snapshots WHERE account_id='checking' AND cursor_hash=?", ("recovered-hash",)).fetchall()
+            self.assertGreaterEqual(len(hashes), 2)
+        replay_file, = folder.glob("Everyday-checking-recovered-hash-b*.csv")
+        with replay_file.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([row["ID"] for row in rows], ["plaid:bank-one:tx-1"])
+        with (folder / "balance-history.txt").open(newline="", encoding="utf-8") as handle:
+            balance_rows = list(csv.DictReader(handle))
+        self.assertEqual(sum(row["Cursor Hash"] == "recovered-hash" and row["New Transactions"] == "1" for row in balance_rows), 2)
+
+    def test_direct_firefly_receives_expanded_tag_array(self):
+        self.setup_bank()
+        self.post("/api/profiles", {"id": "person-one", "config": {"mode": "direct", "dry_run": False,
+                                                                 "firefly_url": "http://firefly.test", "firefly_token": "synthetic-token"}})
+        self.assertEqual(self.post("/api/connections/bank-one/configure", {"accounts": {"checking": {"firefly_account_id": 7, "currency": "CAD"}},
+            "account_aliases": {"checking": "Checking account"}, "cursor_hash_override": "tag-hash",
+            "firefly_tag_templates": ["bank-%ACCOUNT_ALIAS%", "batch-%CURSOR_HASH%", "%DATE%_%TIME%", "batch-%CURSOR_HASH%"]}).status_code, 200)
+        lookup = Mock(status_code=200)
+        lookup.json.return_value = {"data": []}
+        written = Mock(ok=True)
+        written.json.return_value = {"data": {"id": "1"}}
+        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
+            Worker(self.db, self.plaid, self.root / "exports").run_once()
+        tags = post.call_args.kwargs["json"]["transactions"][0]["tags"]
+        self.assertEqual(tags[:2], ["bank-Checking account", "batch-tag-hash"])
+        self.assertEqual(len(tags), 3)
+        self.assertRegex(tags[2], r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+
     def test_atomic_csv_marks_rollback_before_commit(self):
         with self.assertRaises(RuntimeError):
             with CsvDeliveryStore(self.db.path) as store:
@@ -442,6 +509,8 @@ class ServiceTests(unittest.TestCase):
 
     def test_second_persona_partial_account_configuration(self):
         self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        worker.run_once()
         # A second profile has USD savings plus an ignored card, different from
         # persona one's CAD checking. No shared connection keys or ownership.
         document = {"format": "plaid-firefly-link", "version": 1, "environment": "sandbox", "items": [{
@@ -454,6 +523,27 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(second["metadata"][0]["balances"]["current"])
         self.assertEqual(second["profile"], "person-two")
         self.assertEqual(self.db.connection("bank-one")["profile"], "person-one")
+        self.assertEqual(self.post("/api/profiles", {"id": "person-two", "config": {
+            "mode": "importer", "dry_run": False, "importer_profiles": IMPORTER,
+        }}).status_code, 200)
+        self.assertEqual(self.post("/api/connections/second-bank/configure", {
+            "accounts": {"savings": {"firefly_account_id": 12, "currency": "USD", "importer_profile": "standard"}},
+            "ignore_accounts": ["card"], "account_aliases": {"savings": "Reserve", "card": "Credit"},
+            "export_filename_template": "%ACCOUNT_ALIAS%-%IMPORTER_PROFILE%-%CURSOR_HASH%",
+        }).status_code, 200)
+        savings = {**TX, "transaction_id": "savings-tx", "account_id": "savings", "iso_currency_code": "USD"}
+        self.plaid.updates = [([savings], [], [], "second-cursor")]
+        with patch.object(self.plaid, "call", side_effect=[
+            {"item": {"item_id": "item-two", "error": None}}, {"accounts": second["metadata"]},
+        ]):
+            worker.run_once()
+        folder = self.root / "exports" / "second-bank"
+        balance = folder / "account_savings_Reserve" / "balance-history.txt"
+        export = balance.parent / f"Reserve-standard-{cursor_hash('second-cursor')}.csv"
+        with export.open(newline="", encoding="utf-8") as handle:
+            self.assertEqual(next(csv.DictReader(handle))["ID"], "plaid:second-bank:savings-tx")
+        self.assertIn(cursor_hash("second-cursor"), balance.read_text(encoding="utf-8"))
+        self.assertFalse(list((folder / "account_card_Credit").glob("*.csv")))
 
     def test_disconnect_revokes_and_cancels_without_removing_history(self):
         self.setup_bank()

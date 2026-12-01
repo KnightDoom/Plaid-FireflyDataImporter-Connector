@@ -13,15 +13,17 @@ import io
 import json
 import logging
 import os
-import re
 import sqlite3
 import sys
+import uuid
+from contextlib import suppress
 from decimal import Decimal
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import requests
+from export_format import cursor_hash, path_component
 
 LOG = logging.getLogger("plaid_firefly")
 FIREFLY_LOG = logging.getLogger("connector.firefly")
@@ -164,12 +166,14 @@ class Store:
             balance_limit TEXT,
             currency_code TEXT,
             account_type TEXT,
-            account_subtype TEXT)""")
-        existing_balance_columns = {
-            row[1] for row in self.db.execute("PRAGMA table_info(balance_snapshots)")
-        }
-        for column in ("account_type", "account_subtype"):
-            if column not in existing_balance_columns:
+            account_subtype TEXT,
+            cursor_hash TEXT)""")
+        balance_columns = {"account_type", "account_subtype", "cursor_hash"}
+        existing = {row[1] for row in self.db.execute("PRAGMA table_info(balance_snapshots)")}
+        if balance_columns - existing:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = {row[1] for row in self.db.execute("PRAGMA table_info(balance_snapshots)")}
+            for column in sorted(balance_columns - existing):
                 self.db.execute(f"ALTER TABLE balance_snapshots ADD COLUMN {column} TEXT")
         self.db.execute("""CREATE INDEX IF NOT EXISTS balance_snapshots_lookup
             ON balance_snapshots(item_key, account_id, pulled_at)""")
@@ -197,15 +201,16 @@ class Store:
                 ON CONFLICT(item_key) DO UPDATE SET cursor=excluded.cursor""", (item_key, cursor))
 
     def record_balance_snapshots(self, item_key: str, pulled_at: str, pull_cursor: str,
-                                 accounts: list[dict[str, Any]]) -> None:
+                                 accounts: list[dict[str, Any]], *, batch_hash=None) -> None:
         rows = []
         for account in accounts:
+            account_id = str(account.get("account_id", ""))
             balances = account.get("balances") or {}
             currency = (balances.get("iso_currency_code")
                         or balances.get("unofficial_currency_code"))
             rows.append((
                 item_key,
-                str(account.get("account_id", "")),
+                account_id,
                 pulled_at,
                 pull_cursor,
                 account.get("name"),
@@ -216,6 +221,8 @@ class Store:
                 currency,
                 account.get("type"),
                 account.get("subtype"),
+                cursor_hash(pull_cursor) if batch_hash is None else batch_hash,
+                batch_hash is None, item_key, account_id, pulled_at,
             ))
         if not rows:
             return
@@ -223,8 +230,9 @@ class Store:
             self.db.executemany("""INSERT INTO balance_snapshots (
                 item_key, account_id, pulled_at, pull_cursor, account_name,
                 official_name, current_balance, available_balance, balance_limit,
-                currency_code, account_type, account_subtype)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+                currency_code, account_type, account_subtype, cursor_hash)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE ? OR NOT EXISTS (SELECT 1 FROM balance_snapshots WHERE item_key=? AND account_id=? AND pulled_at=?)""", rows)
 
     def close(self) -> None:
         self.db.close()
@@ -237,10 +245,11 @@ class Store:
 
 
 class Firefly:
-    def __init__(self, session: requests.Session, base_url: str, token: str):
+    def __init__(self, session: requests.Session, base_url: str, token: str, *, tags=()):
         self.session = session
         self.url = base_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        self.tags = tags
 
     def asset_accounts(self) -> list[dict[str, str]]:
         accounts = []
@@ -312,6 +321,8 @@ class Firefly:
             "currency_code": currency, "description": counterparty,
             "external_id": ext_id,
         }
+        if self.tags:
+            part["tags"] = self.tags
         if value > 0:
             part.update(source_id=account_id, destination_name=counterparty)
         else:
@@ -481,11 +492,6 @@ def render_csv(rows: list[dict[str, Any]], account: dict[str, Any], config: dict
         raise SyncError("CSV contains data not supported by the selected bank encoding") from exc
 
 
-def path_component(value: str) -> str:
-    component = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._")
-    return component or "unknown"
-
-
 def log_export_error(output, stage, error):
     error_name = errno.errorcode.get(error.errno, type(error).__name__)
     EXPORT_LOG.error("%s failed while %s (%s). Check the configured export directory, volume permissions and disk space.",
@@ -493,7 +499,7 @@ def log_export_error(output, stage, error):
 
 
 class CsvExporter:
-    def __init__(self, destinations: dict[str, str], profiles: dict[str, dict]):
+    def __init__(self, destinations: dict[str, str], profiles: dict[str, dict], *, reserve_output=None, before_publish=None):
         if not isinstance(destinations, dict) or not destinations:
             raise SyncError("IMPORTER_DESTINATIONS_JSON must be a nonempty bank-to-directory mapping")
         self.destinations: dict[str, Path] = {}
@@ -511,6 +517,10 @@ class CsvExporter:
             except SyncError as exc:
                 raise SyncError(f"Invalid importer profile {profile_name!r}: {exc}") from exc
         self.profiles = profiles
+        self.reserve_output = reserve_output
+        self.before_publish = before_publish
+        self.last_output = None
+        self.row_count = 0
 
     def write(self, bank_key: str, account_id: str, rows: list[dict[str, Any]],
               account: dict[str, Any], batch_cursor: str) -> Path:
@@ -526,13 +536,17 @@ class CsvExporter:
         except (SyncError, ValueError):
             EXPORT_LOG.error("CSV export could not format the batch. Check the profile’s encoding, date format and columns.")
             raise
-        cursor_hash = hashlib.sha256(batch_cursor.encode("utf-8")).hexdigest()[:16]
-        file_name = (f"plaid-{path_component(bank_key)}-{path_component(account_id)}-"
-                     f"{path_component(profile_name)}-{cursor_hash}.csv")
-        output_path = destination / file_name
+        if self.reserve_output:
+            output_path = self.reserve_output()
+            destination = output_path.parent
+        else:
+            file_name = (f"plaid-{path_component(bank_key)}-{path_component(account_id)}-"
+                         f"{path_component(profile_name)}-{cursor_hash(batch_cursor)}.csv")
+            output_path = destination / file_name
         config_path = output_path.with_suffix(".json")
-        temporary_csv = destination / f".{file_name}.{os.getpid()}.tmp"
-        temporary_config = destination / f".{config_path.name}.{os.getpid()}.tmp"
+        nonce = uuid.uuid4().hex
+        temporary_csv = destination / f".plaid.csv.{nonce}.tmp"
+        temporary_config = destination / f".plaid.json.{nonce}.tmp"
         stage = "creating the destination directory"
         try:
             destination.mkdir(parents=True, exist_ok=True)
@@ -545,20 +559,22 @@ class CsvExporter:
             temporary_csv.write_bytes(csv_bytes)
             # Publish the config first, then the CSV. A directory watcher will
             # never see a CSV without its matching importer configuration.
+            if self.before_publish:
+                self.before_publish()
             stage = "publishing the Firefly configuration JSON"
             os.replace(temporary_config, config_path)
             stage = "publishing the CSV"
             os.replace(temporary_csv, output_path)
         except OSError as exc:
             log_export_error("CSV export", stage, exc)
-            try:
-                temporary_config.unlink(missing_ok=True)
-                temporary_csv.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise SyncError(f"Could not write CSV output for bank {bank_key!r}") from exc
+        finally:
+            for temporary in (temporary_config, temporary_csv):
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
         LOG.info("Wrote %d transactions for bank %s to %s and %s",
                  len(rows), bank_key, output_path, config_path)
+        self.last_output, self.row_count = output_path, len(rows)
         return output_path
 
 
@@ -577,26 +593,40 @@ class BalanceHistoryExporter:
             self.destinations[bank_key] = Path(destination)
 
     def write(self, bank_key: str, pulled_at: str, accounts: list[dict[str, Any]],
-              new_transactions: dict[str, int]) -> None:
+              new_transactions: dict[str, int], *, batch_hash=None, account_directories=None) -> None:
         destination = self.destinations.get(bank_key)
         if destination is None:
             raise SyncError(f"No export destination configured for bank {bank_key!r}; cannot write balance history")
         history_dir = destination / "Balance History"
         stage = "creating the balance history directory"
         try:
-            history_dir.mkdir(parents=True, exist_ok=True)
+            if account_directories is None:
+                history_dir.mkdir(parents=True, exist_ok=True)
             stage = "appending a balance history row"
             for account in accounts:
                 account_id = str(account["account_id"])
                 balances = account.get("balances") or {}
-                output_path = history_dir / f"account-{path_component(account_id)}.txt"
+                if account_directories is None:
+                    output_path = history_dir / f"account-{path_component(account_id)}.txt"
+                else:
+                    account_dir = account_directories[account_id]
+                    account_dir.mkdir(parents=True, exist_ok=True)
+                    output_path = account_dir / "balance-history.txt"
+                    if output_path.is_symlink():
+                        raise SyncError("Balance history requires a regular file in the account directory.")
                 needs_header = not output_path.exists() or output_path.stat().st_size == 0
+                if not needs_header and batch_hash is not None:
+                    with output_path.open(newline="", encoding="utf-8") as handle:
+                        if any(row.get("Pull Time") == pulled_at and row.get("Cursor Hash") == batch_hash
+                               for row in csv.DictReader(handle)):
+                            continue
                 with output_path.open("a", newline="", encoding="utf-8") as handle:
                     writer = csv.writer(handle, lineterminator="\n")
                     if needs_header:
                         writer.writerow([
                             "Pull Time", "Balance", "Currency Code", "Account Type",
                             "Account Subtype", "New Transactions",
+                            *(["Cursor Hash"] if batch_hash is not None else []),
                         ])
                     currency = (balances.get("iso_currency_code")
                                 or balances.get("unofficial_currency_code") or "")
@@ -607,12 +637,12 @@ class BalanceHistoryExporter:
                         account.get("type") or "",
                         account.get("subtype") or "",
                         new_transactions.get(account_id, 0),
+                        *([batch_hash] if batch_hash is not None else []),
                     ])
         except OSError as exc:
             log_export_error("Balance history export", stage, exc)
             raise SyncError(f"Could not write balance history for bank {bank_key!r}") from exc
-        LOG.info("Wrote balance history for %d accounts in bank %s to %s",
-                 len(accounts), bank_key, history_dir)
+        LOG.info("Updated balance history for %d accounts in bank %s", len(accounts), bank_key)
 
 
 def process_item(item: dict[str, Any], store: Store, session: requests.Session,
@@ -621,7 +651,7 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                  record_balances: bool = False,
                  balance_history: BalanceHistoryExporter | None = None,
                  updates: tuple | None = None, advance_cursor: bool = True,
-                 start_date: str | None = None, lease_guard=None) -> tuple[int, int]:
+                 start_date: str | None = None, lease_guard=None, reexport_csv: bool = False) -> tuple[int, int]:
     item_key = item["key"]
     if not item_key.replace("-", "").replace("_", "").isalnum():
         raise SyncError("Item key should contain only letters, numbers, '_' or '-'")
@@ -667,7 +697,8 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                 review += 1
                 if not dry_run:
                     store.mark(ext_id, fp, "review_modified")
-            continue
+            if not (reexport_csv and exporter is not None and known == (fp, "exported")):
+                continue
         # Authoritative search makes recovery safe when an earlier POST succeeded but sqlite did not update.
         found = None if dry_run or exporter is not None else firefly.find(ext_id)
         if found:

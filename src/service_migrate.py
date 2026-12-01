@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from export_format import CONNECTION_EXPORT_FIELDS
 from service_store import identifier
 
 
@@ -165,7 +166,8 @@ def import_document(db, data, environment, *, preview=False):
             if account_id not in known_ids:
                 metadata.append({"account_id": account_id, "name": account_id, "balances": {"iso_currency_code": mapping.get("currency")}})
         valid_mappings = {k: v for k, v in mappings.items() if v.get("firefly_account_id")}
-        connection_config = {"accounts": valid_mappings, "ignore_accounts": item.get("ignore_accounts", [])}
+        connection_config = {"accounts": valid_mappings, "ignore_accounts": item.get("ignore_accounts", []),
+                             **{key: item[key] for key in CONNECTION_EXPORT_FIELDS if key in item}}
         destination = export_directory(item["destination"]) if item.get("destination") else destinations.get(key)
         if destination:
             connection_config["destination"] = destination

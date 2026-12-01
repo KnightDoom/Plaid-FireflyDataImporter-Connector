@@ -26,7 +26,7 @@ from service_worker import Worker
 from service_migrate import encrypt_export
 from service_backup import unwrap, wrap
 from plaid_firefly import CSV_FIELDS
-from test_service import FakePlaid, PASSWORD, PASSWORD_HASH, IMPORTER
+from test_service import FakePlaid, PASSWORD, PASSWORD_HASH, IMPORTER, TX
 
 
 class QuietHandler(WSGIRequestHandler):
@@ -178,6 +178,16 @@ def main():
                 expect(page.locator("[data-firefly]")).to_have_value("7")
                 expect(page.locator("[data-currency]")).to_have_value("CAD")
                 page.locator("[data-importer]").select_option("standard")
+                page.get_by_role("textbox", name="Account alias", exact=True).fill("Everyday")
+                page.get_by_text("Export, tags & recovery", exact=True).click()
+                override_field = page.locator("[data-cursor-override]")
+                expect(override_field).to_be_hidden()
+                page.get_by_label("Override cursor hash in exports and tags").check()
+                expect(override_field).to_be_visible()
+                expect(override_field).to_have_value(database.snapshot()["connections"][0]["cursor_hash"])
+                override_field.fill("browser-hash")
+                page.locator("[data-filename-template]").fill("%ACCOUNT_ALIAS%-%CURSOR_HASH%.csv")
+                page.locator("[data-tag-templates]").fill("plaid-%ACCOUNT_ALIAS%")
                 page.get_by_role("button", name="Save mappings", exact=True).click()
                 expect(page.locator("#status")).to_contain_text("Mappings saved")
                 worker.run_once()
@@ -191,9 +201,7 @@ def main():
                 expect(hint).to_contain_text("Live runs save the Plaid cursor")
                 page.keyboard.press("Escape")
                 expect(hint).to_be_hidden()
-                page.get_by_role("button", name="Save mappings", exact=True).focus()
-                page.keyboard.press("Tab")
-                expect(sync).to_be_focused()
+                sync.focus()
                 expect(hint).to_contain_text("Queue a transaction pull")
                 expect(hint).to_be_visible()
                 sync.click()
@@ -233,6 +241,10 @@ def main():
                 expect(page.locator("#runs")).to_be_hidden()
                 expect(page.locator("#account-runs")).to_contain_text("exported_awaiting_importer")
                 assert len(list((root / "exports").rglob("*.csv"))) == 1
+                account_dir = root / "exports" / "bank-one" / "account_checking_Everyday"
+                assert (account_dir / "Everyday-browser-hash.csv").is_file()
+                assert (account_dir / "Everyday-browser-hash.json").is_file()
+                assert "browser-hash" in (account_dir / "balance-history.txt").read_text(encoding="utf-8")
                 page.get_by_text("Debug log & state export", exact=True).click()
                 assert "Check configuration: completed" in page.locator("#debug-log").input_value()
                 with page.expect_download() as diagnostics:
@@ -278,6 +290,18 @@ def main():
                 page.get_by_text("Verified webhook receipts", exact=True).click()
                 page.locator("#receipts .error-code").get_by_text("ERROR", exact=True).hover()
                 expect(hint).to_contain_text("Plaid Item error notification")
+                page.get_by_role("button", name="Profiles & accounts", exact=True).click()
+                page.get_by_text("Export, tags & recovery", exact=True).click()
+                page.get_by_label("Recovery start date").fill("2000-01-01")
+                page.once("dialog", lambda dialog: dialog.accept())
+                page.get_by_role("button", name="Replay from date", exact=True).click()
+                expect(page.locator("#status")).to_contain_text("Queued recovery replay")
+                plaid.updates.append(([TX], [], [], "synthetic-replay-cursor"))
+                live_hash = database.snapshot()["connections"][0]["cursor_hash"]
+                assert worker.run_once()
+                assert plaid.fetches[-1] is None
+                assert database.snapshot()["connections"][0]["cursor_hash"] == live_hash
+                assert len(list(account_dir.glob("Everyday-browser-hash-b*.csv"))) == 1
                 page.get_by_role("button", name="Import, export & maintenance", exact=True).click()
                 with page.expect_download() as sqlite_download:
                     page.locator("#download-sqlite").click()

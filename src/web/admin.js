@@ -512,12 +512,25 @@ function renderBanks() {
     const profile = state.profiles.find(p => p.id === selected);
     const importerNames = Object.keys(profile.config.importer_profiles || {});
     const ignored = bank.config.ignore_accounts || [], mappings = bank.config.accounts || {};
+    const override = bank.config.cursor_hash_override || "";
     section.innerHTML = `<h3>${escape(bank.institution_name)} · ${escape(bank.key)}</h3><p class="help">${escape(bank.environment)} · Item ${escape(bank.item_id)} · <span class="status-label">${isErrorCode(bank.status) || bank.status === "needs_reauthorization" ? errorCodeMarkup(bank.status) : escape(bank.status)}</span></p>
       <label class="check"><input type="checkbox" data-enabled ${bank.enabled ? "checked" : ""}>Enable imports for this connection</label>
       <label>Export directory (optional; must be beneath the server’s EXPORT_ROOT)<input data-destination value="${escape(bank.config.destination || "")}" placeholder="Default: /exports/${escape(bank.key)}/"></label>
-      <div class="scroll"><table><thead><tr><th>Account</th><th>Cached balance</th><th>Firefly account ID</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
+      <details class="bank-delivery-settings"><summary>Export, tags &amp; recovery</summary>
+        <div class="grid">
+          <label>CSV filename format<input data-filename-template maxlength="200" value="${escape(bank.config.export_filename_template || "")}" placeholder="plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv"></label>
+          <label>Direct Firefly tags (one per line)<textarea data-tag-templates rows="2" spellcheck="false" placeholder="plaid-%ACCOUNT_ALIAS%${"\n"}import-%DATE%">${escape((bank.config.firefly_tag_templates || []).join("\n"))}</textarea></label>
+        </div>
+        <p class="help">Use <code>%DATE%</code>, <code>%TIME%</code>, <code>%CURSOR_HASH%</code>, <code>%IMPORTER_PROFILE%</code>, <code>%ACCOUNT_ALIAS%</code>, <code>%ACCOUNT_ID%</code>, <code>%BANK_KEY%</code> and <code>%BATCH_ID%</code>. Date and time use UTC.</p>
+        <label class="check"><input type="checkbox" data-override-hash${override ? " checked" : ""}>Override cursor hash in exports and tags</label>
+        <label data-cursor-override-field${override ? "" : " hidden"}>Cursor hash override<input data-cursor-override maxlength="64" spellcheck="false" value="${escape(override || bank.cursor_hash || "")}"><span class="help">Current derived hash: ${escape(bank.cursor_hash || "Unavailable until the first live sync")}. Plaid’s saved sync cursor stays in place.</span></label>
+        <label>Recovery start date<input data-replay-start type="date" value="${escape(profile.config.import_start_date || "")}"></label>
+        <button type="button" class="secondary" data-replay aria-description="Request available Plaid history from this date while keeping the regular sync cursor. CSV replay can recreate exports already delivered.">Replay from date</button>
+      </details>
+      <div class="scroll"><table><thead><tr><th>Account</th><th>Account alias</th><th>Cached balance</th><th>Firefly account ID</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
         const mapping = mappings[a.account_id] || {}, balance = a.balances || {};
         return `<tr data-account="${escape(a.account_id)}"><td>${escape(a.name || "Account")} · ${escape(a.mask || "")}<br><code>${escape(a.account_id)}</code><br>${escape(a.type || "")} / ${escape(a.subtype || "")}</td>
+          <td><input data-account-alias maxlength="80" value="${escape(bank.config.account_aliases?.[a.account_id] || "")}" aria-label="Account alias"></td>
           <td>${balance.current == null ? "Unavailable" : escape(balance.current)}</td>
           <td><select data-firefly-picker aria-label="Firefly asset account" hidden></select><input data-firefly type="number" min="1" value="${escape(mapping.firefly_account_id)}" aria-label="Firefly account ID"></td>
           <td><input data-currency maxlength="3" value="${escape(mapping.currency || balance.iso_currency_code || "")}" aria-label="Currency"></td>
@@ -531,10 +544,26 @@ function renderBanks() {
       b.disabled = bank.status === "disconnected"; b.onclick = () => action(b, fn); toolbar.append(b);
     }
     const path = `/api/connections/${encodeURIComponent(bank.key)}`;
+    const overrideCheckbox = section.querySelector("[data-override-hash]");
+    const overrideField = section.querySelector("[data-cursor-override]");
+    overrideCheckbox.onchange = () => { section.querySelector("[data-cursor-override-field]").hidden = !overrideCheckbox.checked; };
+    const replayButton = section.querySelector("[data-replay]");
+    replayButton.disabled = bank.status === "disconnected";
+    replayButton.onclick = () => action(replayButton, async () => {
+      const start = section.querySelector("[data-replay-start]").value;
+      if (!start) throw Error("Choose a recovery start date.");
+      const warning = profile.config.mode === "direct" ? "The normal sync cursor stays in place. Firefly checks existing transaction IDs."
+        : "This can recreate previously exported transactions. Review duplicate detection in Firefly Data Importer before processing the files.";
+      if (!confirm(`Replay available transactions from ${start}?\n${warning}`)) return;
+      const result = await api(path + "/action", {action:"replay",start_date:start});
+      status(`Queued recovery replay as job ${result.job_id}. See Activity & results for progress.`);
+    });
     button("Save mappings", "Save account assignments, ignored accounts and connection settings. An enabled bank queues a sync.", async () => {
-      const accounts = {}, ignore_accounts = [];
+      const accounts = {}, ignore_accounts = [], account_aliases = Object.create(null);
       for (const row of section.querySelectorAll("tr[data-account]")) {
         const id = row.dataset.account;
+        const alias = row.querySelector("[data-account-alias]").value.trim();
+        if (alias) account_aliases[id] = alias;
         if (row.querySelector("[data-ignore]").checked) { ignore_accounts.push(id); continue; }
         const value = row.querySelector("[data-firefly]").value;
         if (!value) continue; // Unmapped remains visibly awaiting configuration.
@@ -542,7 +571,12 @@ function renderBanks() {
         const importer = row.querySelector("[data-importer]").value; if (importer) mapping.importer_profile = importer;
         accounts[id] = mapping;
       }
-      await api(path + "/configure", {accounts,ignore_accounts,destination:section.querySelector("[data-destination]").value.trim(),enabled:section.querySelector("[data-enabled]").checked});
+      const cursor_hash_override = overrideCheckbox.checked ? overrideField.value.trim() : "";
+      if (overrideCheckbox.checked && !cursor_hash_override) throw Error("Enter a cursor hash override or clear the checkbox.");
+      await api(path + "/configure", {accounts,ignore_accounts,account_aliases,cursor_hash_override,
+        export_filename_template:section.querySelector("[data-filename-template]").value.trim(),
+        firefly_tag_templates:section.querySelector("[data-tag-templates]").value.split(/\r?\n/).map(tag => tag.trim()).filter(Boolean),
+        destination:section.querySelector("[data-destination]").value.trim(),enabled:section.querySelector("[data-enabled]").checked});
       status("Mappings saved. Enabled connections have queued work; refresh Activity for results."); await refresh();
     });
     button("Sync now", "Queue a transaction pull for this bank. Live runs save the Plaid cursor when updates are staged. Dry runs preview changes.", async () => { const result = await api(path + "/action", {action:"sync"});status("Queued job " + result.job_id + ". Activity will show pull and account delivery outcomes."); });
@@ -580,7 +614,8 @@ function renderFireflyPickers(accounts) {
 }
 function bankDrafts() {
   const drafts = [];
-  const attributes = ["data-firefly", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination"];
+  const attributes = ["data-firefly", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination",
+    "data-account-alias", "data-override-hash", "data-cursor-override", "data-filename-template", "data-tag-templates", "data-replay-start"];
   for (const bank of $("banks").querySelectorAll("[data-bank]")) {
     for (const attribute of attributes) {
       for (const input of bank.querySelectorAll(`[${attribute}]`)) {
@@ -602,6 +637,7 @@ function restoreBankDrafts(drafts, renames) {
     const input = parent?.querySelector(`[${field.attribute}]`);
     if (!input) continue;
     input[field.property] = field.attribute === "data-importer" && Object.hasOwn(renames, field.value) ? renames[field.value] : field.value;
+    if (field.attribute === "data-override-hash") input.onchange();
   }
 }
 function renderHistory() {

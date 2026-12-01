@@ -8,10 +8,12 @@ import random
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
+from export_format import DEFAULT_FILENAME, account_folder, export_filename, firefly_tags, template_values
 from plaid_firefly import BalanceHistoryExporter, CsvExporter, Firefly, Store, SyncError, external_id, process_item
 from service_api import HOSTS, PlaidClient, PlaidFailure, account_metadata
 from service_store import Database, setting, sqlite_error_detail
@@ -27,18 +29,28 @@ class Worker:
         self.client = plaid or PlaidClient(database=self.db)
         self.root = Path(export_root or os.getenv("EXPORT_ROOT", "/exports")).resolve()
 
-    def stage(self, connection, guard):
-        with self.db.connect() as conn:
-            row = conn.execute("SELECT cursor FROM cursors WHERE item_key=?", (connection["key"],)).fetchone()
-        cursor = row[0] if row else None
+    def stage(self, connection, guard, *, replay_job_id=None, replay_start=None):
+        cursor = None
+        if not replay_start:
+            with self.db.connect() as conn:
+                row = conn.execute("SELECT cursor FROM cursors WHERE item_key=?", (connection["key"],)).fetchone()
+            cursor = row[0] if row else None
         updates = self.client.fetch(connection["access_token"], cursor)
+        if replay_start:
+            added, modified, removed, snapshot_cursor = updates
+            snapshot = {tx["transaction_id"]: tx for tx in added + modified}
+            for tx in removed:
+                snapshot.pop(tx["transaction_id"], None)
+            updates = (list(snapshot.values()), [], [], snapshot_cursor)
         guard()
         encrypted = self.db.encrypt(updates)
         with self.db.connect(True) as conn:
             # Lease guard immediately before the short commit; no network here.
-            conn.execute("INSERT INTO batches(bank_key,cursor,payload,created) VALUES (?,?,?,?)",
-                (connection["key"], updates[3], encrypted, time.time()))
-            conn.execute("INSERT INTO cursors VALUES (?,?) ON CONFLICT(item_key) DO UPDATE SET cursor=excluded.cursor", (connection["key"], updates[3]))
+            batch_id = conn.execute("INSERT INTO batches(bank_key,cursor,payload,created,replay_job_id,replay_start) VALUES (?,?,?,?,?,?)",
+                (connection["key"], updates[3], encrypted, time.time(), replay_job_id, replay_start)).lastrowid
+            if not replay_start:
+                conn.execute("INSERT INTO cursors VALUES (?,?) ON CONFLICT(item_key) DO UPDATE SET cursor=excluded.cursor", (connection["key"], updates[3]))
+            return dict(conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone())
 
     def run_once(self):
         job = self.db.claim()
@@ -73,6 +85,9 @@ class Worker:
             if connection["environment"] != self.client.environment:
                 raise SyncError("ENVIRONMENT_MISMATCH")
             profile = self.db.profile(connection["profile"])["config"]
+            replay = job["trigger"].startswith("replay_from_")
+            if replay and profile.get("dry_run", True):
+                raise SyncError("PROFILE_INCOMPLETE")
             item = self.client.call("/item/get", {"access_token": connection["access_token"]})["item"]
             if connection["item_id"].startswith("unresolved:"):
                 with self.db.connect() as conn:
@@ -93,29 +108,22 @@ class Worker:
             for batch in pending:
                 self.deliver(connection, profile, dict(batch), run_id, guard)
             if not profile.get("dry_run", True):
-                self.stage(connection, guard)
-                with self.db.connect() as conn:
-                    batch = dict(conn.execute("SELECT * FROM batches WHERE bank_key=? AND state='pending' ORDER BY id LIMIT 1", (connection["key"],)).fetchone())
-                self.deliver(connection, profile, batch, run_id, guard)
+                replay_staged = False
+                if replay:
+                    # A retry can reach here after the staged replay was delivered.
+                    with self.db.connect() as conn:
+                        replay_staged = conn.execute("SELECT 1 FROM batches WHERE bank_key=? AND replay_job_id=?", (connection["key"], job["id"])).fetchone() is not None
+                if not replay_staged:
+                    batch = self.stage(connection, guard, replay_job_id=job["id"] if replay else None,
+                                       replay_start=job["trigger"].removeprefix("replay_from_") if replay else None)
+                    self.deliver(connection, profile, batch, run_id, guard)
             else:
                 # Dry run must not advance the authoritative cursor or hide history.
                 with self.db.connect() as conn:
                     row = conn.execute("SELECT cursor FROM cursors WHERE item_key=?", (connection["key"],)).fetchone()
                 updates = self.client.fetch(connection["access_token"], row[0] if row else None)
-                self.deliver(connection, profile, {"id": None, "cursor": updates[3], "payload": self.db.encrypt(updates)}, run_id, guard)
+                self.deliver(connection, profile, {"id": None, "created": time.time(), "payload": self.db.encrypt(updates)}, run_id, guard)
                 status = "dry_run"
-            if not profile.get("dry_run", True):
-                from datetime import datetime, timezone
-                pulled_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-                with self.db.connect() as conn:
-                    records = conn.execute("SELECT account_id,counts FROM account_runs WHERE run_id=?", (run_id,)).fetchall()
-                counts = {}
-                for record in records:
-                    counts[record["account_id"]] = counts.get(record["account_id"], 0) + json.loads(record["counts"])["delivered"]
-                with Store(self.db.path) as store:
-                    store.record_balance_snapshots(connection["key"], pulled_at, store.cursor(connection["key"]) or "", metadata)
-                destination = self.export_destination(connection, run_id)
-                BalanceHistoryExporter({connection["key"]: str(destination)}).write(connection["key"], pulled_at, metadata, counts)
         except PlaidFailure as error:
             error_code, request_id, retryable = error.code, error.request_id, error.retryable
             status = "failed"
@@ -164,6 +172,36 @@ class Worker:
             raise SyncError("PROFILE_INCOMPLETE")
         return destination
 
+    def reserve_export(self, batch_id, account_id, destination, filename, batch_hash):
+        with self.db.connect(True) as conn:
+            reservation = conn.execute("SELECT output_path,publishing FROM batch_exports WHERE batch_id=? AND account_id=?",
+                                       (batch_id, account_id)).fetchone()
+            if reservation:
+                if reservation["publishing"]:
+                    return self.checked_export_path(Path(reservation["output_path"]))
+                conn.execute("DELETE FROM batch_exports WHERE batch_id=? AND account_id=?", (batch_id, account_id))
+            path = self.checked_export_path(destination / filename)
+            attempt = 0
+            while path.exists() or path.is_symlink() or path.with_suffix(".json").exists() or path.with_suffix(".json").is_symlink() or conn.execute(
+                "SELECT 1 FROM batch_exports WHERE output_path=?", (str(path),)
+            ).fetchone():
+                attempt += 1
+                suffix = f"-b{batch_id}" + (f"-{attempt}" if attempt > 1 else "")
+                path = destination / (Path(filename).stem + suffix + ".csv")
+            conn.execute("INSERT INTO batch_exports(batch_id,account_id,output_path,cursor_hash) VALUES (?,?,?,?)",
+                         (batch_id, account_id, str(path), batch_hash))
+            return path
+
+    def mark_export_publishing(self, batch_id, account_id):
+        with self.db.connect(True) as conn:
+            conn.execute("UPDATE batch_exports SET publishing=1 WHERE batch_id=? AND account_id=?", (batch_id, account_id))
+
+    def checked_export_path(self, path):
+        if path.parent.is_symlink() or not path.parent.resolve().is_relative_to(self.root):
+            LOG.error("Account export directory must be a real directory inside EXPORT_ROOT.")
+            raise SyncError("PROFILE_INCOMPLETE")
+        return path
+
     def deliver(self, connection, profile, batch, run_id, guard):
         added, modified, removed, cursor = self.db.decrypt(batch["payload"])
         mappings = connection["config"].get("accounts", {})
@@ -172,11 +210,23 @@ class Worker:
         incomplete, failures = False, False
         mode, dry_run = profile.get("mode", "importer"), profile.get("dry_run", True)
         destination = self.export_destination(connection, run_id)
-        # Persist the per-account results in the encrypted batch, so a crash after
-        # CSV publication reuses its deterministic filename and original payload.
+        account_metadata_by_id = {account["account_id"]: account for account in connection["metadata"]}
+        aliases = connection["config"].get("account_aliases", {})
+        pulled_at = datetime.fromtimestamp(batch["created"], timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        with self.db.connect() as conn:
+            artifacts = {row["account_id"]: row for row in conn.execute("SELECT * FROM batch_exports WHERE batch_id=?", (batch["id"],))}
+        # Keep the reserved path and delivery result alongside the staged payload
+        # so a restarted worker can resume publishing the same CSV/JSON pair.
         for account_id in sorted(ids):
             guard()
             account_status, error, output = "no_updates", "", ""
+            mapping = mappings.get(account_id, {})
+            values = template_values(connection, account_id, mapping, batch, cursor)
+            artifact = artifacts.get(account_id)
+            account_dir = destination / account_folder(account_id, aliases.get(account_id, ""))
+            if artifact and artifact["publishing"]:
+                values["CURSOR_HASH"] = artifact["cursor_hash"]
+                account_dir = self.checked_export_path(Path(artifact["output_path"])).parent
             local = tuple([tx for tx in rows if tx["account_id"] == account_id] for rows in (added, modified, removed)) + (cursor,)
             counts = {"added": len(local[0]), "modified": len(local[1]), "removed": len(local[2]),
                 "pending": sum(bool(tx.get("pending")) for tx in local[0] + local[1]), "delivered": 0, "review": 0}
@@ -188,12 +238,23 @@ class Worker:
                     account_status = "ignored"
                 elif account_id not in mappings:
                     account_status, incomplete = "awaiting_mapping", True
+                elif mode == "importer" and not dry_run and artifact and artifact["delivered"] is not None:
+                    output = artifact["output_path"]
+                    counts["delivered"] = artifact["delivered"]
+                    account_status = "exported_awaiting_importer"
                 else:
                     exporter = None
                     if mode == "importer":
                         try:
-                            exporter = CsvExporter({connection["key"]: str(destination)}, profile.get("importer_profiles", {}))
-                            if mappings[account_id].get("importer_profile") not in exporter.profiles:
+                            filename = export_filename(connection["config"].get("export_filename_template", DEFAULT_FILENAME), values)
+                            def reserve_output():
+                                return self.reserve_export(batch["id"], account_id, account_dir, filename, values["CURSOR_HASH"])
+                            def before_publish():
+                                guard()
+                                self.mark_export_publishing(batch["id"], account_id)
+                            exporter = CsvExporter({connection["key"]: str(destination)}, profile.get("importer_profiles", {}),
+                                                   reserve_output=reserve_output, before_publish=before_publish)
+                            if mapping.get("importer_profile") not in exporter.profiles:
                                 raise ValueError()
                         except (SyncError, ValueError):
                             LOG.warning("Run %d cannot export CSV. Check the assigned importer profile and its configuration.", run_id)
@@ -201,19 +262,30 @@ class Worker:
                     elif not profile.get("firefly_url") or not profile.get("firefly_token"):
                         LOG.warning("Run %d cannot deliver to Firefly. Save the Firefly URL and API token in the profile.", run_id)
                         raise SyncError("PROFILE_INCOMPLETE")
+                    tags = []
+                    if mode == "direct":
+                        try:
+                            tags = firefly_tags(connection["config"].get("firefly_tag_templates", []), values)
+                        except ValueError:
+                            LOG.warning("Run %d cannot render the Firefly tags. Check the configured templates.", run_id)
+                            raise SyncError("PROFILE_INCOMPLETE") from None
                     # CSV ledger marks commit together. A crash after file publication
                     # before this commit replays the identical batch filename/content.
                     store_class = CsvDeliveryStore if mode == "importer" else Store
                     with requests.Session() as session, store_class(self.db.path) as store:
-                        firefly = Firefly(session, profile.get("firefly_url", ""), profile.get("firefly_token", ""))
-                        item = {"key": connection["key"], "access_token": connection["access_token"], "accounts": {account_id: mappings[account_id]}}
+                        firefly = Firefly(session, profile.get("firefly_url", ""), profile.get("firefly_token", ""), tags=tags)
+                        item = {"key": connection["key"], "access_token": connection["access_token"], "accounts": {account_id: mapping}}
                         delivered, review = process_item(item, store, session, firefly, exporter,
                             "", "", HOSTS[self.client.environment], dry_run, updates=local,
-                            advance_cursor=False, start_date=profile.get("import_start_date", ""), lease_guard=guard)
+                            advance_cursor=False, start_date=batch.get("replay_start") or profile.get("import_start_date", ""),
+                            lease_guard=guard, reexport_csv=bool(batch.get("replay_start")))
+                        if exporter and exporter.last_output:
+                            store.completed_export = (exporter.row_count, batch["id"], account_id)
                     counts.update(delivered=delivered, review=review)
                     account_status = "dry_run" if dry_run else "reconciliation_required" if review else "exported_awaiting_importer" if mode == "importer" and delivered else "imported" if delivered else "no_updates"
-                    if mode == "importer" and delivered and not dry_run:
-                        output = str(destination)
+                    if exporter and exporter.last_output:
+                        output = str(exporter.last_output)
+                        account_dir = exporter.last_output.parent
             except SyncError as exc:
                 error = "PROFILE_INCOMPLETE" if str(exc) == "PROFILE_INCOMPLETE" else "DELIVERY_FAILED"
                 account_status = "awaiting_configuration" if error == "PROFILE_INCOMPLETE" else "failed"
@@ -231,6 +303,16 @@ class Worker:
             with self.db.connect() as conn:
                 conn.execute("INSERT INTO account_runs(run_id,account_id,status,counts,error_code,output_path) VALUES (?,?,?,?,?,?)",
                     (run_id, account_id, account_status, json.dumps(counts), error, output))
+            if not dry_run and account_id in account_metadata_by_id and not error and account_status != "awaiting_mapping":
+                guard()
+                self.checked_export_path(account_dir / "balance-history.txt")
+                balance = [account_metadata_by_id[account_id]]
+                batch_hash = values["CURSOR_HASH"]
+                with Store(self.db.path) as store:
+                    store.record_balance_snapshots(connection["key"], pulled_at, cursor, balance, batch_hash=batch_hash)
+                BalanceHistoryExporter({connection["key"]: str(destination)}).write(
+                    connection["key"], pulled_at, balance, {account_id: counts["delivered"]},
+                    batch_hash=batch_hash, account_directories={account_id: account_dir})
         if incomplete:
             raise SyncError("MAPPING_REQUIRED")
         if failures:
@@ -262,6 +344,7 @@ class CsvDeliveryStore(Store):
     def __init__(self, path):
         super().__init__(path)
         self.pending_marks = []
+        self.completed_export = None
 
     def mark(self, key, fp, status, group_id=None):
         self.pending_marks.append((key, fp, status, group_id))
@@ -273,5 +356,7 @@ class CsvDeliveryStore(Store):
                     self.db.executemany("""INSERT INTO ledger VALUES (?,?,?,?)
                         ON CONFLICT(external_id) DO UPDATE SET fingerprint=excluded.fingerprint,
                         status=excluded.status,firefly_group_id=COALESCE(excluded.firefly_group_id,ledger.firefly_group_id)""", self.pending_marks)
+                    if self.completed_export:
+                        self.db.execute("UPDATE batch_exports SET delivered=? WHERE batch_id=? AND account_id=?", self.completed_export)
         finally:
             self.close()

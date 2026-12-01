@@ -19,7 +19,7 @@ from service_locking import service_lock
 MAX_BACKUP_BYTES = 256 * 1024 * 1024
 TABLES = {"cursors", "ledger", "balance_snapshots", "service_meta", "profiles", "connections",
     "link_sessions", "jobs", "batches", "runs", "account_runs", "receipts", "audit", "auth_sessions",
-    "login_limits", "oidc_states", "service_secrets"}
+    "login_limits", "oidc_states", "service_secrets", "batch_exports"}
 ENCRYPTED_COLUMNS = [("profiles", "id", "config"), ("connections", "key", "token"),
     ("connections", "key", "config"), ("connections", "key", "metadata"),
     ("link_sessions", "id", "token"), ("batches", "id", "payload"),

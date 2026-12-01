@@ -17,6 +17,8 @@
 .importer-columns td input,.importer-columns td select{min-width:100px}
 #import-review-details{white-space:pre-wrap;overflow-wrap:anywhere}
 #banks [data-firefly-picker]{max-width:18rem}
+.bank-delivery-settings{margin:16px 0}
+.bank table{min-width:860px}
 .activity-panel summary{font-size:1.1rem}
 .activity-panel:not([open]) summary{margin-bottom:0}
 .error-code {

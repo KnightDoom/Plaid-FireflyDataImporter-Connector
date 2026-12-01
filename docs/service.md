@@ -256,6 +256,28 @@ saves the cursor when it stages a pull. **Activity & results** shows delivery
 separately. In CSV mode, the worker exports a CSV/JSON pair for Firefly III Data
 Importer to process. There is no separate Firefly cursor in the connector.
 
+For a missed export, select a **Recovery start date** on the bank and click
+**Replay from date**. Replay uses the date inclusively and is limited to the
+transaction history currently available from Plaid. Regular sync keeps its saved
+position. CSV replay can regenerate previously delivered transactions with the
+same External IDs. Confirm duplicate detection in Data Importer before consuming
+replay files. Direct delivery continues to check existing External IDs.
+
+Under **Accounts & mappings**, set aliases that are unique within the bank
+regardless of case. New CSV/JSON pairs and `balance-history.txt` files go under
+`<bank export directory>/account_<account ID>_<alias>/`; a blank alias omits
+the last part of the folder name. Configure Data Importer to pick up files in
+the account subfolders. Each balance history entry includes the cursor hash.
+
+**CSV filename format** and **Direct Firefly tags (one per line)** support
+`%DATE%` (UTC YYYY-MM-DD), `%TIME%` (UTC HH-MM-SS), `%CURSOR_HASH%`,
+`%IMPORTER_PROFILE%`, `%ACCOUNT_ALIAS%`, `%ACCOUNT_ID%`, `%BANK_KEY%`, and
+`%BATCH_ID%`. An unset account alias falls back to the account ID in templates.
+The connector adds the CSV extension when omitted and adds a batch suffix if
+the target name already exists. Direct Firefly tags apply to new transactions.
+Check **Override cursor hash in exports and tags** to edit the hash. The field
+starts with the currently derived hash when no override is saved.
+
 ## History, balances and CSV semantics
 
 Follow the three roles with `docker compose logs -f admin webhook worker`.

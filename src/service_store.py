@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from cryptography.fernet import Fernet
+from export_format import cursor_hash
 from plaid_firefly import Store
 
 
@@ -87,6 +88,11 @@ class Database:
                     id INTEGER PRIMARY KEY, bank_key TEXT NOT NULL, cursor TEXT NOT NULL,
                     payload TEXT NOT NULL, created REAL NOT NULL,
                     state TEXT NOT NULL DEFAULT 'pending');
+                CREATE TABLE IF NOT EXISTS batch_exports (
+                    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL, output_path TEXT NOT NULL UNIQUE,
+                    cursor_hash TEXT NOT NULL, publishing INTEGER NOT NULL DEFAULT 0, delivered INTEGER,
+                    PRIMARY KEY(batch_id, account_id));
                 CREATE TABLE IF NOT EXISTS runs (
                     id INTEGER PRIMARY KEY, job_id INTEGER, bank_key TEXT NOT NULL,
                     trigger TEXT NOT NULL, started REAL NOT NULL, finished REAL,
@@ -115,6 +121,10 @@ class Database:
                 if column not in session_columns:
                     db.execute(f"ALTER TABLE auth_sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
             db.execute("BEGIN IMMEDIATE")
+            batch_columns = {r[1] for r in db.execute("PRAGMA table_info(batches)")}
+            for column, declaration in (("replay_job_id", "INTEGER"), ("replay_start", "TEXT")):
+                if column not in batch_columns:
+                    db.execute(f"ALTER TABLE batches ADD COLUMN {column} {declaration}")
             check = db.execute("SELECT value FROM service_meta WHERE key='key_check'").fetchone()
             if check:
                 if self.decrypt(check[0]) != {"valid": True}:
@@ -180,9 +190,9 @@ class Database:
         row = db.execute("SELECT enabled,status FROM connections WHERE key=?", (bank_key,)).fetchone()
         if not row or not row["enabled"] or row["status"] == "disconnected":
             return None
-        active = db.execute("SELECT id,state FROM jobs WHERE bank_key=? AND state IN ('queued','running')", (bank_key,)).fetchone()
+        active = db.execute("SELECT id,state,trigger FROM jobs WHERE bank_key=? AND state IN ('queued','running')", (bank_key,)).fetchone()
         if active:
-            if active["state"] == "running":
+            if active["state"] == "running" or active["trigger"].startswith("replay_from_"):
                 db.execute("UPDATE jobs SET again=1 WHERE id=?", (active["id"],))
             return active["id"]
         return db.execute("INSERT INTO jobs(bank_key,trigger,available) VALUES (?,?,?)", (bank_key, trigger, time.time())).lastrowid
@@ -210,6 +220,7 @@ class Database:
         with self.connect() as db:
             profiles = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY id")]
             connections = [dict(row) for row in db.execute("SELECT * FROM connections ORDER BY profile,key")]
+            hashes = {row["item_key"]: cursor_hash(row["cursor"]) for row in db.execute("SELECT item_key,cursor FROM cursors")}
             history = {}
             for table in ("runs", "account_runs", "jobs", "link_sessions", "receipts", "audit"):
                 columns = {"link_sessions": "id,profile,bank_key,mode,state,created,expires,link_session_id,error_code,completed"}.get(table, "*")
@@ -220,6 +231,7 @@ class Database:
             row["has_firefly_token"] = bool(row["config"].pop("firefly_token", ""))
         for row in connections:
             row.pop("token")
+            row["cursor_hash"] = hashes.get(row["key"], "")
             for key in ("config", "metadata"):
                 row[key] = self.decrypt(row[key])
         for row in history["jobs"]:

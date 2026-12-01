@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -19,6 +20,7 @@ import requests
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from werkzeug.security import check_password_hash
 
+from export_format import CONNECTION_EXPORT_FIELDS, validate_template
 from plaid_firefly import Firefly, SyncError, check_importer_profile, render_mock_importer_csv
 from service_migrate import MigrationConflict, MigrationError
 from service_store import Database, identifier, setting, sqlite_error_detail, token_digest
@@ -140,6 +142,23 @@ def validate_mapping(config, metadata):
             raise ValueError("Mapped accounts need a three-letter ISO currency.")
         if mapping.get("importer_profile"):
             identifier(mapping["importer_profile"])
+    aliases = config.get("account_aliases", {})
+    if not isinstance(aliases, dict) or not aliases.keys() <= known or any(
+        not isinstance(alias, str) or not alias.strip() or len(alias) > 80 or not alias.isprintable() for alias in aliases.values()
+    ):
+        raise ValueError("Enter an account alias of up to 80 printable characters for a known account.")
+    if len({alias.strip().casefold() for alias in aliases.values()}) != len(aliases):
+        raise ValueError("Account aliases must be unique within each bank.")
+    override = config.get("cursor_hash_override", "")
+    if not isinstance(override, str) or (override and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", override)):
+        raise ValueError("Use 1–64 letters, digits, underscores or hyphens for the cursor hash override, starting with a letter or digit.")
+    if "export_filename_template" in config:
+        validate_template(config["export_filename_template"], filename=True)
+    tags = config.get("firefly_tag_templates", [])
+    if not isinstance(tags, list) or len(tags) > 30:
+        raise ValueError("Enter up to 30 Firefly tag templates, one per line.")
+    for template in tags:
+        validate_template(template)
 
 
 def create_admin(database=None, plaid=None, origin=None, password_hash=None, oidc_client=None):
@@ -377,7 +396,14 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             if not destination.is_relative_to(root) or destination == root:
                 raise ValueError("Export destination must be a subdirectory of EXPORT_ROOT.")
             config["destination"] = str(destination)
-        validate_mapping(config, connection["metadata"])
+        for field in CONNECTION_EXPORT_FIELDS:
+            value = data.get(field, connection["config"].get(field))
+            if value not in (None, "", {}, []):
+                config[field] = value
+        try:
+            validate_mapping(config, connection["metadata"])
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
         with db.connect(True) as conn:
             if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
                 abort(409)
@@ -394,11 +420,29 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         connection = db.connection(key)
         if connection["environment"] != client.environment or connection["status"] == "disconnected":
             abort(409)
-        action = body().get("action")
+        data = body()
+        action = data.get("action")
         if action == "sync":
             job = db.enqueue(key, "manual")
             if job is None:
                 raise ValueError("Enable this connection first.")
+            return jsonify(job_id=job)
+        if action == "replay":
+            start = data.get("start_date", "")
+            try:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start) or date.fromisoformat(start) > date.today():
+                    raise ValueError
+            except (TypeError, ValueError):
+                return jsonify(error="Choose a valid recovery start date through today."), 400
+            if db.profile(connection["profile"])["config"].get("dry_run", True):
+                return jsonify(error="Set the connector profile to Live before queuing a recovery replay."), 409
+            with db.connect(True) as conn:
+                if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state IN ('queued','running')", (key,)).fetchone():
+                    return jsonify(error="Wait for this bank’s active job before queuing a recovery replay."), 409
+                job = db.enqueue(key, "replay_from_" + start, conn)
+                if job is None:
+                    return jsonify(error="Enable this connection before queuing a recovery replay."), 409
+            db.audit("replay", key)
             return jsonify(job_id=job)
         if action == "disconnect":
             # Do not revoke a token while the worker is using it.
