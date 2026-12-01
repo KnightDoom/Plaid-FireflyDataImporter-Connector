@@ -258,10 +258,13 @@ Importer to process. There is no separate Firefly cursor in the connector.
 
 For a missed export, select a **Recovery start date** on the bank and click
 **Replay from date**. Replay uses the date inclusively and is limited to the
-transaction history currently available from Plaid. Regular sync keeps its saved
-position. CSV replay can regenerate previously delivered transactions with the
-same External IDs. Confirm duplicate detection in Data Importer before consuming
-replay files. Direct delivery continues to check existing External IDs.
+transaction history currently available from Plaid. CSV replay keeps the saved
+sync position and can regenerate files with the same External IDs. Confirm
+duplicate detection in Data Importer before consuming replay files. Direct
+Firefly replay checks each eligible transaction by External ID and restores it
+if missing, even when the connector previously recorded it as imported. After
+restoring missing history, the worker runs normal sync from the saved Plaid
+cursor to capture newer updates and removals and advance the bank's cursor.
 
 Under **Accounts & mappings**, set aliases that are unique within the bank
 regardless of case. New CSV/JSON pairs and `balance-history.txt` files go under

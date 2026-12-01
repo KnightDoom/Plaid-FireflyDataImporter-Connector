@@ -117,6 +117,11 @@ class Worker:
                     batch = self.stage(connection, guard, replay_job_id=job["id"] if replay else None,
                                        replay_start=job["trigger"].removeprefix("replay_from_") if replay else None)
                     self.deliver(connection, profile, batch, run_id, guard)
+                if replay and profile.get("mode") == "direct":
+                    # Catch up from the saved cursor so changes outside the replay
+                    # date range and removal events still go through normal sync.
+                    batch = self.stage(connection, guard)
+                    self.deliver(connection, profile, batch, run_id, guard)
             else:
                 # Dry run must not advance the authoritative cursor or hide history.
                 with self.db.connect() as conn:
@@ -278,7 +283,8 @@ class Worker:
                         delivered, review = process_item(item, store, session, firefly, exporter,
                             "", "", HOSTS[self.client.environment], dry_run, updates=local,
                             advance_cursor=False, start_date=batch.get("replay_start") or profile.get("import_start_date", ""),
-                            lease_guard=guard, reexport_csv=bool(batch.get("replay_start")))
+                            lease_guard=guard, reexport_csv=bool(batch.get("replay_start")),
+                            restore_missing=mode == "direct" and bool(batch.get("replay_start")))
                         if exporter and exporter.last_output:
                             store.completed_export = (exporter.row_count, batch["id"], account_id)
                     counts.update(delivered=delivered, review=review)

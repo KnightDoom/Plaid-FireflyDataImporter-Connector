@@ -651,7 +651,8 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                  record_balances: bool = False,
                  balance_history: BalanceHistoryExporter | None = None,
                  updates: tuple | None = None, advance_cursor: bool = True,
-                 start_date: str | None = None, lease_guard=None, reexport_csv: bool = False) -> tuple[int, int]:
+                 start_date: str | None = None, lease_guard=None, reexport_csv: bool = False,
+                 restore_missing: bool = False) -> tuple[int, int]:
     item_key = item["key"]
     if not item_key.replace("-", "").replace("_", "").isalnum():
         raise SyncError("Item key should contain only letters, numbers, '_' or '-'")
@@ -678,6 +679,7 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
         current.pop(tx_id, None)
     candidate: dict[str, list[dict]] = {}
     review = 0
+    verify_destination = restore_missing and not dry_run and exporter is None
     for tx in current.values():
         if tx.get("pending") or (cutoff and tx["date"] < cutoff):
             continue
@@ -691,7 +693,12 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
         ext_id = external_id(item_key, tx["transaction_id"])
         fp = fingerprint(tx)
         known = store.seen(ext_id)
-        if known:
+        found = None
+        if verify_destination:
+            if lease_guard:
+                lease_guard()
+            found = firefly.find(ext_id)
+        if known and (not verify_destination or found):
             if known[0] != fp and known[1] in ("imported", "exported", "review_modified", "review_removed", "review_acknowledged"):
                 LOG.warning("An already-imported transaction changed; manual reconciliation required")
                 review += 1
@@ -700,7 +707,8 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
             if not (reexport_csv and exporter is not None and known == (fp, "exported")):
                 continue
         # Authoritative search makes recovery safe when an earlier POST succeeded but sqlite did not update.
-        found = None if dry_run or exporter is not None else firefly.find(ext_id)
+        if not verify_destination and not dry_run and exporter is None:
+            found = firefly.find(ext_id)
         if found:
             if not dry_run:
                 store.mark(ext_id, fp, "imported", found)

@@ -525,7 +525,7 @@ function renderBanks() {
         <label class="check"><input type="checkbox" data-override-hash${override ? " checked" : ""}>Override cursor hash in exports and tags</label>
         <label data-cursor-override-field${override ? "" : " hidden"}>Cursor hash override<input data-cursor-override maxlength="64" spellcheck="false" value="${escape(override || bank.cursor_hash || "")}"><span class="help">Current derived hash: ${escape(bank.cursor_hash || "Unavailable until the first live sync")}. Plaid’s saved sync cursor stays in place.</span></label>
         <label>Recovery start date<input data-replay-start type="date" value="${escape(profile.config.import_start_date || "")}"></label>
-        <button type="button" class="secondary" data-replay aria-description="Request available Plaid history from this date while keeping the regular sync cursor. CSV replay can recreate exports already delivered.">Replay from date</button>
+        <button type="button" class="secondary" data-replay aria-description="${profile.config.mode === "direct" ? "Restore missing Firefly transactions from this date, then catch up the bank’s regular sync cursor." : "Regenerate CSV exports from available history while keeping the bank’s regular sync cursor."}">Replay from date</button>
       </details>
       <div class="scroll"><table><thead><tr><th>Account</th><th>Account alias</th><th>Cached balance</th><th>Firefly account ID</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
         const mapping = mappings[a.account_id] || {}, balance = a.balances || {};
@@ -552,7 +552,7 @@ function renderBanks() {
     replayButton.onclick = () => action(replayButton, async () => {
       const start = section.querySelector("[data-replay-start]").value;
       if (!start) throw Error("Choose a recovery start date.");
-      const warning = profile.config.mode === "direct" ? "The normal sync cursor stays in place. Firefly checks existing transaction IDs."
+      const warning = profile.config.mode === "direct" ? "The worker will restore missing Firefly transactions for all mapped accounts and then catch up the bank’s regular sync cursor. Transactions still in Firefly are matched by External ID."
         : "This can recreate previously exported transactions. Review duplicate detection in Firefly Data Importer before processing the files.";
       if (!confirm(`Replay available transactions from ${start}?\n${warning}`)) return;
       const result = await api(path + "/action", {action:"replay",start_date:start});

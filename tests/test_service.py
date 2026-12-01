@@ -379,6 +379,57 @@ class ServiceTests(unittest.TestCase):
         with Store(self.db.path) as store:
             self.assertIsNone(store.seen("fake-id"))
 
+    def test_direct_replay_restores_missing_firefly_records_and_catches_up_cursor(self):
+        self.setup_bank()
+        self.post("/api/profiles", {"id": "person-one", "config": {
+            "mode": "direct", "dry_run": False, "firefly_url": "http://firefly.test",
+            "firefly_token": "synthetic-token",
+        }})
+        retained = {**TX, "transaction_id": "retained"}
+        older = {**TX, "transaction_id": "older", "date": "2000-01-01"}
+        removed = {**TX, "transaction_id": "removed"}
+        self.plaid.updates = [([TX, retained, older, removed], [], [], "live-before")]
+        firefly_ids, created = {}, []
+
+        def create(tx, mapping, ext_id):
+            firefly_ids[ext_id] = str(len(created) + 1)
+            created.append(ext_id)
+            return firefly_ids[ext_id]
+
+        destination = Mock()
+        destination.find.side_effect = firefly_ids.get
+        destination.store.side_effect = create
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        missing = "plaid:bank-one:tx-1"
+        removal = {"transaction_id": "removed", "account_id": "checking"}
+        old_update = {**older, "transaction_id": "late-old"}
+        with patch("service_worker.Firefly", return_value=destination):
+            worker.run_once()
+            del firefly_ids[missing]
+            del firefly_ids["plaid:bank-one:older"]
+            created.clear()
+            self.plaid.updates = [
+                ([TX, retained, older], [], [], "replay-snapshot"),
+                ([old_update], [], [removal], "live-after"),
+            ]
+            reply = self.post("/api/connections/bank-one/action", {"action": "replay", "start_date": "2001-01-01"})
+            self.assertEqual(reply.status_code, 200, reply.json)
+            destination.store.side_effect = SyncError("synthetic Firefly failure")
+            worker.run_once()
+            self.assertEqual(self.plaid.fetches, [None, None])
+            with self.db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT cursor FROM cursors").fetchone()[0], "live-before")
+                conn.execute("UPDATE jobs SET available=0")
+            destination.store.side_effect = create
+            worker.run_once()
+
+        self.assertEqual(created, [missing, "plaid:bank-one:late-old"])
+        self.assertEqual(self.plaid.fetches, [None, None, "live-before"])
+        with Store(self.db.path) as store:
+            self.assertEqual(store.cursor("bank-one"), "live-after")
+            self.assertEqual(store.seen("plaid:bank-one:removed")[1], "review_removed")
+        self.assertEqual(self.db.snapshot()["runs"][0]["status"], "success")
+
     def test_direct_partial_failure_records_success_and_recovers_without_duplicates(self):
         self.setup_bank()
         self.post("/api/profiles", {"id": "person-one", "name": "Direct", "config": {"mode": "direct", "dry_run": False,
