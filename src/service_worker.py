@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -22,6 +23,7 @@ from service_store import Database, JobCancelled, setting, sqlite_error_detail
 
 LOG = logging.getLogger("connector.worker")
 HEARTBEAT_INTERVAL = 60
+DELIVERY_PROGRESS_INTERVAL = 10
 MISSING_DIRECT_FIELDS = set(DIRECT_SOURCE_ERRORS.values())
 CONFIGURATION_ERRORS = {"MAPPING_REQUIRED", "PROFILE_INCOMPLETE"} | MISSING_DIRECT_FIELDS
 
@@ -32,7 +34,7 @@ class Worker:
         self.client = plaid or PlaidClient(database=self.db)
         self.root = Path(export_root or os.getenv("EXPORT_ROOT", "/exports")).resolve()
 
-    def stage(self, connection, guard, *, report=None, replay_job_id=None, replay_start=None):
+    def stage(self, connection, guard, *, run_id, report=None, replay_job_id=None, replay_start=None):
         cursor = None
         if not replay_start:
             with self.db.connect() as conn:
@@ -40,6 +42,8 @@ class Worker:
             cursor = row[0] if row else None
         guard()
         updates = self.client.fetch(connection["access_token"], cursor, report=report)
+        fetched_at = time.time()
+        transactions = self.db.encrypt_run_transactions(updates)
         if replay_start:
             added, modified, removed, snapshot_cursor = updates
             snapshot = {tx["transaction_id"]: tx for tx in added + modified}
@@ -49,14 +53,15 @@ class Worker:
         guard()
         encrypted = self.db.encrypt(updates)
         with self.db.connect(True) as conn:
-            # Lease guard immediately before the short commit; no network here.
+            self.db.record_run_pull(conn, run_id, "replay" if replay_start else "sync", fetched_at, transactions)
             batch_id = conn.execute("INSERT INTO batches(bank_key,cursor,payload,created,replay_job_id,replay_start) VALUES (?,?,?,?,?,?)",
                 (connection["key"], updates[3], encrypted, time.time(), replay_job_id, replay_start)).lastrowid
             if not replay_start:
                 conn.execute("INSERT INTO cursors VALUES (?,?) ON CONFLICT(item_key) DO UPDATE SET cursor=excluded.cursor", (connection["key"], updates[3]))
             return dict(conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone())
 
-    def record_progress(self, run_id, message):
+    def record_progress(self, run_id, message, *, level=logging.INFO):
+        LOG.log(level, "Run %d: %s", run_id, message)
         try:
             with self.db.connect(timeout=1) as conn:
                 conn.execute("INSERT INTO run_events(run_id,at,message) VALUES (?,?,?)", (run_id, time.time(), message))
@@ -93,13 +98,13 @@ class Worker:
             run_id = inserted.lastrowid
         thread = threading.Thread(target=heartbeat, daemon=True)
         thread.start()
-        LOG.info("Started job %d (run %d).", job["id"], run_id)
+        LOG.info("Started job %d (run %d), attempt %d.", job["id"], run_id, job["attempts"])
         error_code, request_id, retryable, status = "", "", False, "success"
         sync_status = delivery_status = "not_run"
         retry_scheduled = False
 
-        def report(message):
-            self.record_progress(run_id, message)
+        def report(message, *, level=logging.INFO):
+            self.record_progress(run_id, message, level=level)
 
         def report_fetch(message):
             guard()
@@ -160,7 +165,7 @@ class Worker:
                 if not replay_staged:
                     sync_status = "failed"
                     report("Fetching transaction history from Plaid." if replay else "Fetching transaction updates from Plaid.")
-                    batch = self.stage(connection, guard, report=report_fetch, replay_job_id=job["id"] if replay else None,
+                    batch = self.stage(connection, guard, run_id=run_id, report=report_fetch, replay_job_id=job["id"] if replay else None,
                                        replay_start=job["trigger"].removeprefix("replay_from_") if replay else None)
                     sync_status = "success"
                     deliver_batch(batch)
@@ -171,7 +176,7 @@ class Worker:
                     # date range and removal events still go through normal sync.
                     sync_status = "failed"
                     report("Fetching updates from the saved sync cursor.")
-                    batch = self.stage(connection, guard, report=report_fetch)
+                    batch = self.stage(connection, guard, run_id=run_id, report=report_fetch)
                     sync_status = "success"
                     deliver_batch(batch)
             else:
@@ -182,8 +187,13 @@ class Worker:
                 report("Fetching transaction updates for a dry run.")
                 guard()
                 updates = self.client.fetch(connection["access_token"], row[0] if row else None, report=report_fetch)
+                fetched_at = time.time()
+                transactions = self.db.encrypt_run_transactions(updates)
+                guard()
+                with self.db.connect(True) as conn:
+                    self.db.record_run_pull(conn, run_id, "dry_run", fetched_at, transactions)
                 sync_status = "success"
-                deliver_batch({"id": None, "created": time.time(), "payload": self.db.encrypt(updates)})
+                deliver_batch({"id": None, "created": fetched_at, "payload": self.db.encrypt(updates)})
                 status = "dry_run"
         except JobCancelled:
             status = "cancelled"
@@ -200,7 +210,7 @@ class Worker:
         except SyncError as error:
             # Only fixed local messages are persisted. Never include remote bodies.
             if isinstance(error, DeliveryError):
-                report(error.diagnostic)
+                report(error.diagnostic, level=logging.ERROR)
             message = str(error)
             error_code = message if message in CONFIGURATION_ERRORS | {"ENVIRONMENT_MISMATCH", "CONNECTION_DISABLED"} else "DELIVERY_FAILED"
             retryable = error_code == "DELIVERY_FAILED"
@@ -209,14 +219,12 @@ class Worker:
                 delivery_status = status
         except sqlite3.Error as error:
             detail = sqlite_error_detail(error)
-            LOG.error("Job %d failed while accessing state. %s", job["id"], detail)
-            report(detail)
+            report(detail, level=logging.ERROR)
             error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
         except Exception as error:
             phase = "delivery" if delivery_status == "failed" else "sync"
             detail = f"Unexpected local error during {phase} ({type(error).__name__})."
-            LOG.error("Run %d: %s", run_id, detail)
-            report(detail)
+            report(detail, level=logging.ERROR)
             error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
         finally:
             stop.set()
@@ -240,8 +248,12 @@ class Worker:
                         if active["again"] and not error_code:
                             self.db.enqueue(job["bank_key"], "coalesced_webhook", conn)
             level = logging.WARNING if error_code or not active else logging.INFO
-            LOG.log(level, "Finished job %d (run %d) with status %s%s. See Activity & results for details.",
-                    job["id"], run_id, status if active else "lease_lost", "; retry scheduled" if retry_scheduled else "")
+            safe_code = isinstance(error_code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", error_code)
+            code = f" Error: {error_code}." if safe_code else ""
+            retry = f" Retry scheduled in about {delay:.0f}s." if retry_scheduled else ""
+            LOG.log(level, "Finished job %d (run %d) with status %s in %.1fs. Sync: %s. Delivery: %s.%s%s",
+                    job["id"], run_id, status if active else "lease_lost",
+                    time.time() - started, sync_status, delivery_status, code, retry)
         return True
 
     def export_destination(self, connection, run_id):
@@ -249,8 +261,7 @@ class Worker:
             destination = Path(connection["config"].get("destination") or self.root / connection["key"]).resolve()
         except (OSError, RuntimeError, ValueError):
             detail = "Could not resolve the export directory. Check the configured path and mounted volume."
-            LOG.error("Run %d: %s", run_id, detail)
-            self.record_progress(run_id, detail)
+            self.record_progress(run_id, detail, level=logging.ERROR)
             raise
         if not destination.is_relative_to(self.root) or destination == self.root:
             LOG.error("Run %d cannot export to the configured directory. Choose a subdirectory of EXPORT_ROOT.", run_id)
@@ -296,6 +307,10 @@ class Worker:
         incomplete, failures = False, False
         missing_direct_field = ""
         mode, dry_run = profile.get("mode", "importer"), profile.get("dry_run", True)
+        delivery_mode = "direct Firefly delivery" if mode == "direct" else "CSV export"
+        batch_label = f"Batch {batch['id']}" if batch["id"] else "Dry run"
+        self.record_progress(run_id, f"{batch_label}: {delivery_mode} for {len(ids)} accounts. "
+                             f"Plaid changes: {len(added)} added, {len(modified)} modified, {len(removed)} removed.")
         destination = self.export_destination(connection, run_id)
         account_metadata_by_id = {account["account_id"]: account for account in connection["metadata"]}
         aliases = connection["config"].get("account_aliases", {})
@@ -309,10 +324,12 @@ class Worker:
             self.record_progress(run_id, "No accounts to process in this batch.")
         for index, account_id in enumerate(sorted(ids), 1):
             guard()
-            self.record_progress(run_id, f"Processing account {index} of {len(ids)} in this batch.")
+            account_label = f"Account {index} of {len(ids)}"
+            account_started = time.monotonic()
             account_status, error, output = "no_updates", "", ""
             review_external_id = None
             diagnostic = None
+            failed_transaction = None
             mapping = mappings.get(account_id, {})
             values = template_values(connection, account_id, mapping, batch, cursor)
             artifact = artifacts.get(account_id)
@@ -323,6 +340,18 @@ class Worker:
             local = tuple([tx for tx in rows if tx["account_id"] == account_id] for rows in (added, modified, removed)) + (cursor,)
             counts = {"added": len(local[0]), "modified": len(local[1]), "removed": len(local[2]),
                 "pending": sum(bool(tx.get("pending")) for tx in local[0] + local[1]), "delivered": 0, "review": 0}
+            self.record_progress(run_id, f"{account_label}: {counts['added']} added, {counts['modified']} modified, "
+                                 f"{counts['removed']} removed, {counts['pending']} pending.")
+
+            next_report = 0.0
+
+            def report_delivery(phase, position, total):
+                nonlocal next_report
+                now = time.monotonic()
+                if position == 1 or now >= next_report:
+                    self.record_progress(run_id, f"{account_label}: {phase} ({position} of {total}).")
+                    next_report = now + DELIVERY_PROGRESS_INTERVAL
+
             transaction_ids = {external_id(connection["key"], tx["transaction_id"]) for tx in local[0] + local[1]}
             with Store(self.db.path) as before_store:
                 before = {tx_id: before_store.seen(tx_id) for tx_id in transaction_ids}
@@ -389,13 +418,15 @@ class Worker:
                     store_class = CsvDeliveryStore if mode == "importer" else Store
                     with requests.Session() as session, store_class(self.db.path) as store:
                         firefly = Firefly(session, profile.get("firefly_url", ""), profile.get("firefly_token", ""),
-                                          tags=tags, direct_profiles=profile.get("direct_profiles"), direct_tag_values=values)
+                                          tags=tags, direct_profiles=profile.get("direct_profiles"), direct_tag_values=values,
+                                          lease_guard=guard)
                         item = {"key": connection["key"], "access_token": connection["access_token"], "accounts": {account_id: mapping}}
                         delivered, review = process_item(item, store, session, firefly, exporter,
                             "", "", HOSTS[self.client.environment], dry_run, updates=local,
                             advance_cursor=False, start_date=batch.get("replay_start") or profile.get("import_start_date", ""),
                             lease_guard=guard, reexport_csv=bool(batch.get("replay_start")),
-                            restore_missing=mode == "direct" and bool(batch.get("replay_start")))
+                            restore_missing=mode == "direct" and bool(batch.get("replay_start")),
+                            report_delivery=report_delivery)
                         if exporter and exporter.last_output:
                             store.completed_export = (exporter.row_count, batch["id"], account_id)
                     counts.update(delivered=delivered, review=review)
@@ -413,15 +444,22 @@ class Worker:
                     missing_direct_field = error
                 if isinstance(exc, (DirectSourceError, DeliveryError)):
                     review_external_id = exc.external_id
+                if review_external_id:
+                    # Resolve the final version of the transaction, preferring Plaid's modified entry.
+                    tx = next((tx for rows in (local[1], local[0]) for tx in reversed(rows)
+                               if external_id(connection["key"], tx["transaction_id"]) == review_external_id), None)
+                    if tx is not None:
+                        failed_transaction = self.db.encrypt({
+                            "plaid": tx,
+                            "firefly": exc.firefly_payload if isinstance(exc, DeliveryError) else None,
+                        })
                 if isinstance(exc, DeliveryError):
                     diagnostic = exc.diagnostic
                 elif isinstance(exc, DirectSourceError):
                     field = "description" if error == DIRECT_SOURCE_ERRORS["description"] else "transaction date"
                     diagnostic = f"None of the selected Plaid sources supplied a valid {field}. Review the Direct Mode Profile."
                 if error == "DELIVERY_FAILED":
-                    diagnostic = diagnostic or "Delivery stopped before this account finished. Check the worker logs for the matching run."
-                    LOG.error("Run %d had a %s delivery failure for an account. See Account delivery results.",
-                              run_id, "CSV" if mode == "importer" else "Firefly API")
+                    diagnostic = diagnostic or "Delivery stopped before this account finished. No specific reason was recorded."
                 # Direct API delivery may have committed some transactions before
                 # a later write failed. Report those successes rather than zero.
                 with Store(self.db.path) as after_store:
@@ -429,10 +467,12 @@ class Worker:
                         (after_store.seen(tx_id) or (None, None))[1] in {"imported", "exported"}
                         for tx_id in transaction_ids)
             with self.db.connect() as conn:
-                conn.execute("""INSERT INTO account_runs(run_id,account_id,status,counts,error_code,output_path,review_external_id,diagnostic)
-                    VALUES (?,?,?,?,?,?,?,?)""", (run_id, account_id, account_status, json.dumps(counts), error, output, review_external_id, diagnostic))
+                conn.execute("""INSERT INTO account_runs(run_id,account_id,status,counts,error_code,output_path,
+                    review_external_id,diagnostic,failed_transaction) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (run_id, account_id, account_status, json.dumps(counts), error, output, review_external_id, diagnostic, failed_transaction))
             if diagnostic:
-                self.record_progress(run_id, f"Account {index} of {len(ids)}: {diagnostic}")
+                level = logging.ERROR if error == "DELIVERY_FAILED" else logging.WARNING
+                self.record_progress(run_id, f"{account_label}: {diagnostic}", level=level)
             if not dry_run and account_id in account_metadata_by_id and not error and account_status != "awaiting_mapping":
                 guard()
                 self.checked_export_path(account_dir / "balance-history.txt")
@@ -443,6 +483,10 @@ class Worker:
                 BalanceHistoryExporter({connection["key"]: str(destination)}).write(
                     connection["key"], pulled_at, balance, {account_id: counts["delivered"]},
                     batch_hash=batch_hash, account_directories={account_id: account_dir})
+            count_label = "would deliver" if dry_run else "delivered"
+            self.record_progress(run_id, f"{account_label}: {account_status.replace('_', ' ')} in "
+                                 f"{time.monotonic() - account_started:.1f}s. {counts['delivered']} {count_label}, "
+                                 f"{counts['review']} need review.")
         if missing_direct_field:
             raise SyncError(missing_direct_field)
         if incomplete:

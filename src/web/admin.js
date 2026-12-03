@@ -65,7 +65,7 @@ const errorHelp = {
   PROFILE_INCOMPLETE: "Delivery settings are missing or invalid. Check the assigned delivery profile and the CSV export or Firefly connection settings.",
   DIRECT_DESCRIPTION_MISSING: "None of the selected Plaid sources supplied a description. Review the transaction and add a fallback source in its Direct Mode Profile, then sync again.",
   DIRECT_DATE_MISSING: "None of the selected Plaid sources supplied a valid date. Review the transaction and add a fallback source in its Direct Mode Profile, then sync again.",
-  DELIVERY_FAILED: "The worker could not deliver updates. Check its logs for the matching run number. Look for export directory, permission or disk-space errors in CSV mode, or Firefly connectivity and HTTP errors in direct mode.",
+  DELIVERY_FAILED: "Open the matching job in Activity & results and select this run attempt. Any recorded failure reason appears in Run log and, for account failures, under Delivery by account.",
   LOCAL_PROCESSING_ERROR: "The worker hit an internal error during the sync. Check its container logs for the matching run and verify the SQLite and export volumes.",
   PLAID_UNAVAILABLE: "The connector could not complete the Plaid request. Check worker or admin logs for a network or TLS error, and check Plaid’s service status if it persists.",
   PLAID_ERROR: "Plaid returned an API error without a specific code. Check the request ID and service logs for more detail.",
@@ -234,6 +234,8 @@ function showLogin() {
   dismissRunNotice();
   $("job-dialog").close();
   clearJobDetail();
+  $("run-transaction-dialog").close();
+  clearRunTransactions();
   $("workspace").hidden = true; $("login-panel").hidden = false; $("logout").hidden = true;
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   $("import-password").value = ""; $("import-document").value = "";
@@ -264,17 +266,53 @@ async function action(button, fn) {
   catch (error) { if (state) logDebug(label, "failed"); status(error.message, true); }
   finally { button.disabled = false; }
 }
-function errorCell(code, detail = "", prefix = "") { return {errorCode:code, detail, prefix}; }
+function errorCell(code, detail = "", prefix = "", accountResultId) { return {errorCode:code, detail, prefix, accountResultId}; }
+function failedTransactionMarkup(id) {
+  return id ? `<details class="failed-transaction" data-failed-result="${escape(id)}">
+    <summary>Transaction details</summary><div></div></details>` : "";
+}
+document.addEventListener("toggle", async event => {
+  const disclosure = event.target;
+  if (!(disclosure instanceof HTMLDetailsElement) || !disclosure.open || !disclosure.dataset.failedResult || disclosure.dataset.loaded) return;
+  disclosure.dataset.loaded = "loading";
+  const content = disclosure.querySelector("div");
+  content.textContent = "Loading transaction…";
+  try {
+    const {plaid, firefly} = await api(`/api/account-results/${disclosure.dataset.failedResult}/transaction`);
+    if (!disclosure.isConnected) return;
+    content.replaceChildren();
+    for (const [label, value] of [["Plaid transaction", plaid], ["Firefly request", firefly]]) {
+      if (value == null) continue;
+      const title = document.createElement("strong");
+      title.textContent = label;
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(value, null, 2);
+      content.append(title, pre);
+    }
+  } catch (error) {
+    if (!disclosure.isConnected) return;
+    content.textContent = error.status === 404 ? "Transaction details are no longer available." : "Could not load transaction details. Close and reopen to retry.";
+    delete disclosure.dataset.loaded;
+  }
+}, true);
 function table(target, headers, rows) {
   const element = $(target);
   if (element.contains(helpTrigger)) hideHelp();
   const cellMarkup = cell => {
     if (cell && Object.hasOwn(cell, "errorCode")) {
-      return escape(cell.prefix) + [errorCodeMarkup(cell.errorCode), escape(cell.detail)].filter(Boolean).join(" / ");
+      return escape(cell.prefix) + [errorCodeMarkup(cell.errorCode), escape(cell.detail)].filter(Boolean).join(" / ") +
+        failedTransactionMarkup(cell.accountResultId);
+    }
+    if (cell && Object.hasOwn(cell, "deliveryDetail")) {
+      return escape(cell.deliveryDetail) + failedTransactionMarkup(cell.accountResultId);
     }
     if (cell && Object.hasOwn(cell, "jobId")) {
       const id = escape(cell.jobId);
       return `<button class="job-link" type="button" data-job-id="${id}" aria-label="View job ${id}">${id}</button>`;
+    }
+    if (cell && Object.hasOwn(cell, "runId")) {
+      const id = escape(cell.runId);
+      return `<button class="job-link" type="button" data-run-id="${id}" aria-label="View transactions for run ${id}">${id}</button>`;
     }
     return escape(cell);
   };
@@ -869,6 +907,7 @@ function restoreBankDrafts(drafts, renames) {
 }
 let jobDetail = null;
 const jobDialog = $("job-dialog");
+const jobLogSection = $("job-log-section");
 const jobLog = $("job-log");
 const jobAttempt = $("job-attempt");
 const cancelJob = $("cancel-job");
@@ -885,7 +924,7 @@ function clearJobDetail() {
   $("job-account-results").hidden = true;
   $("job-attempt-control").hidden = true;
   cancelJob.hidden = true;
-  jobLog.hidden = true;
+  jobLogSection.hidden = true;
 }
 
 $("jobs").addEventListener("click", event => {
@@ -910,7 +949,7 @@ jobDialog.addEventListener("close", () => {
 jobAttempt.addEventListener("change", () => {
   clearTimeout(jobDetail.timer);
   jobDetail = {...jobDetail, selectedRun:jobAttempt.value};
-  jobLog.hidden = true;
+  jobLogSection.hidden = true;
   $("job-account-results").hidden = true;
   refreshJobDetail(jobDetail);
 });
@@ -934,6 +973,17 @@ cancelJob.addEventListener("click", async () => {
   }
 });
 
+const missingDeliveryDiagnostic = "No specific delivery failure reason was saved for this attempt.";
+function displayRunMessage(message) {
+  return message.replace("Delivery stopped before this account finished. Check the worker logs for the matching run.",
+    missingDeliveryDiagnostic);
+}
+
+function accountDiagnostic(row) {
+  if (row.diagnostic) return displayRunMessage(row.diagnostic);
+  return row.error_code === "DELIVERY_FAILED" ? missingDeliveryDiagnostic : "";
+}
+
 function renderJobAccounts(selection, bankKey, results) {
   const section = $("job-account-results");
   section.hidden = !results.length;
@@ -946,12 +996,13 @@ function renderJobAccounts(selection, bankKey, results) {
     Number(Boolean(b.error_code || b.diagnostic)) - Number(Boolean(a.error_code || a.diagnostic)));
   table("job-accounts", ["Account", "Result", "Delivered / review", "Details"], rows.map(row => {
     const name = bank?.config.account_aliases?.[row.account_id] || names.get(row.account_id);
-    const detail = row.diagnostic || (Object.hasOwn(errorHelp, row.error_code) ? errorHelp[row.error_code] : "");
+    const detail = accountDiagnostic(row) || (Object.hasOwn(errorHelp, row.error_code) ? errorHelp[row.error_code] : "");
     const lines = [detail, row.error_code,
       row.review_external_id && `Transaction reference: ${row.review_external_id}`,
       row.output_path && `Output: ${row.output_path}`].filter(Boolean);
     return [name ? `${name} · ${row.account_id}` : row.account_id, row.status.replaceAll("_", " "),
-      `${row.counts.delivered} / ${row.counts.review}`, lines.join("\n") || "—"];
+      `${row.counts.delivered} / ${row.counts.review}`, {deliveryDetail:lines.join("\n") || "—",
+        accountResultId:row.has_failed_transaction ? row.id : null}];
   }));
 }
 
@@ -1005,17 +1056,17 @@ function renderJobDetail(selection, {job, run, attempts, events, account_results
     entries.sort((first, second) => first.at - second.at);
   }
   if (!entries.length) {
-    jobLog.hidden = true;
+    jobLogSection.hidden = true;
     return;
   }
-  const markup = entries.map(entry => `<li><time>${escape(date(entry.at))}</time>${escape(entry.message)}</li>`).join("");
-  if (jobLog.hidden || selection.markup !== markup) {
-    const follow = jobLog.hidden || selection.runId !== run?.id ||
+  const markup = entries.map(entry => `<li><time>${escape(date(entry.at))}</time>${escape(displayRunMessage(entry.message))}</li>`).join("");
+  if (jobLogSection.hidden || selection.markup !== markup) {
+    const follow = jobLogSection.hidden || selection.runId !== run?.id ||
       jobLog.scrollHeight - jobLog.scrollTop - jobLog.clientHeight <= 2;
     selection.markup = markup;
     selection.runId = run?.id;
     $("job-events").innerHTML = markup;
-    jobLog.hidden = false;
+    jobLogSection.hidden = false;
     if (follow) jobLog.scrollTop = jobLog.scrollHeight;
   }
 }
@@ -1044,12 +1095,113 @@ async function refreshJobDetail(selection) {
   selection.timer = setTimeout(() => refreshJobDetail(selection), 2000);
 }
 
+const runTransactionDialog = $("run-transaction-dialog");
+const runTransactionList = $("run-transactions");
+const runTransactionPrevious = $("run-transaction-previous");
+const runTransactionNext = $("run-transaction-next");
+let runTransactionRequest = null;
+
+function clearRunTransactions() {
+  runTransactionRequest = null;
+  $("run-transaction-context").textContent = "";
+  $("run-transaction-status").textContent = "";
+  runTransactionList.replaceChildren();
+  runTransactionList.hidden = true;
+  runTransactionPrevious.hidden = true;
+  runTransactionNext.hidden = true;
+}
+
+$("runs").addEventListener("click", event => {
+  const button = event.target.closest("[data-run-id]");
+  if (!button) return;
+  $("run-transaction-title").textContent = `Pull run ${button.dataset.runId}`;
+  runTransactionDialog.showModal();
+  loadRunTransactions(button.dataset.runId, 1);
+});
+runTransactionDialog.addEventListener("close", () => {
+  if (runTransactionDialog.open || !runTransactionRequest) return;
+  const {id} = runTransactionRequest;
+  clearRunTransactions();
+  $("runs").querySelector(`[data-run-id="${id}"]`)?.focus({preventScroll:true});
+});
+for (const [id, offset] of [["run-transaction-refresh", 0], ["run-transaction-previous", -1], ["run-transaction-next", 1]]) {
+  $(id).onclick = () => {
+    if (runTransactionRequest) loadRunTransactions(runTransactionRequest.id, runTransactionRequest.page + offset);
+  };
+}
+
+function renderRunTransactions({run, pulls, transactions, page, page_size:pageSize, total}) {
+  $("run-transaction-context").textContent = `${run.bank_key} · ${run.trigger} · ${date(run.started)}`;
+  const labels = {sync:"Transaction sync", replay:"Replay history", dry_run:"Dry run"};
+  const bank = state?.connections.find(connection => connection.key === run.bank_key);
+  const accountNames = new Map((bank?.metadata || []).map(account => [account.account_id, account.name]));
+  const pullById = new Map(pulls.map(pull => [pull.id, pull]));
+  let lastPull;
+  runTransactionList.innerHTML = transactions.map(row => {
+    const tx = row.details;
+    let heading = "";
+    if (row.pull_id !== lastPull) {
+      const pull = pullById.get(row.pull_id);
+      heading = `<h3>${escape(labels[pull.kind] || pull.kind)} <span class="help">${escape(date(pull.fetched_at))}</span></h3>`;
+      lastPull = row.pull_id;
+    }
+    const account = bank?.config.account_aliases?.[tx.account_id] || accountNames.get(tx.account_id) || tx.account_id;
+    const amount = tx.amount == null ? "" : [tx.amount, tx.iso_currency_code || tx.unofficial_currency_code].filter(value => value != null).join(" ");
+    const summary = [row.change, tx.date, tx.merchant_name || tx.name || tx.transaction_id, amount, account].filter(Boolean).join(" · ");
+    const fields = [
+      ["Transaction ID", tx.transaction_id], ["Plaid account ID", tx.account_id], ["Authorized date", tx.authorized_date],
+      ["Plaid name", tx.name], ["Original bank description", tx.original_description],
+      ["Category", tx.personal_finance_category?.detailed || tx.personal_finance_category?.primary],
+      ["Payment channel", tx.payment_channel], ["Pending", tx.pending == null ? null : tx.pending ? "Yes" : "No"]
+    ].filter(([, value]) => value != null && value !== "");
+    return `${heading}<details class="run-transaction"><summary>${escape(summary)}</summary>
+      <dl class="run-transaction-fields">${fields.map(([label, value]) => `<dt>${label}</dt><dd>${escape(value)}</dd>`).join("")}</dl>
+      <details><summary>All Plaid fields (JSON)</summary><pre>${escape(JSON.stringify(tx, null, 2))}</pre></details>
+      </details>`;
+  }).join("");
+  runTransactionList.hidden = !transactions.length;
+  runTransactionList.scrollTop = 0;
+  runTransactionPrevious.hidden = page <= 1;
+  runTransactionNext.hidden = page * pageSize >= total;
+  $("run-transaction-status").textContent = total
+    ? `Showing ${(page - 1) * pageSize + 1}–${(page - 1) * pageSize + transactions.length} of ${total} transaction changes.`
+    : pulls.length ? "Plaid returned no transaction changes."
+      : run.status === "running" ? "No completed pull yet." : "No transaction history was recorded for this run.";
+}
+
+async function loadRunTransactions(id, page) {
+  const request = {id, page};
+  runTransactionRequest = request;
+  $("run-transaction-status").textContent = "Loading transactions…";
+  for (const button of [runTransactionPrevious, runTransactionNext]) button.disabled = true;
+  try {
+    const result = await api(`/api/runs/${id}/transactions?page=${page}`);
+    if (runTransactionRequest !== request || !runTransactionDialog.open) return;
+    request.page = result.page;
+    renderRunTransactions(result);
+  } catch (error) {
+    if (runTransactionRequest !== request || !runTransactionDialog.open) return;
+    $("run-transaction-status").textContent = error.status === 404
+      ? "This run is no longer available." : "Could not load transactions. Use Refresh transactions to try again.";
+    runTransactionList.replaceChildren();
+    runTransactionList.hidden = true;
+  } finally {
+    if (runTransactionRequest === request) {
+      for (const button of [runTransactionPrevious, runTransactionNext]) button.disabled = false;
+    }
+  }
+}
+
 function renderHistory() {
   if ($("view-history").contains(helpTrigger)) hideHelp();
   table("runs", ["Run", "Bank", "Trigger", "Started", "Finished", "Status", "Data sync", "Delivery", "Error / request ID"],
-    state.runs.map(r => [r.id,r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,runOutcome(r.sync_status),runOutcome(r.delivery_status),errorCell(r.error_code, r.request_id)]));
+    state.runs.map(r => [{runId:r.id},r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,runOutcome(r.sync_status),runOutcome(r.delivery_status),errorCell(r.error_code, r.request_id)]));
   table("account-runs", ["Run", "Time triggered", "Account", "Result", "Added / modified / removed", "Delivered / review", "Output / error"],
-    state.account_runs.map(r => [r.run_id,date(r.triggered_at),r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, r.review_external_id || r.output_path)]));
+    state.account_runs.map(r => {
+      const detail = [accountDiagnostic(r), r.review_external_id || r.output_path].filter(Boolean).join(" / ");
+      return [r.run_id,date(r.triggered_at),r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,
+        `${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, detail, "", r.has_failed_transaction ? r.id : null)];
+    }));
   table("sessions", ["Bank / profile", "Action", "Started", "Result", "Session ID", "Error"], state.link_sessions.map(r => [r.bank_key + " / " + r.profile,r.mode,date(r.created),r.state,r.link_session_id,errorCell(r.error_code)]));
   const focusedJob = document.activeElement.dataset.jobId;
   table("jobs", ["Job", "Bank", "Trigger", "Status", "Attempts", "Available", "Error"],

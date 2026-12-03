@@ -328,8 +328,9 @@ class ServiceTests(unittest.TestCase):
                 worker.run_once()
         self.assertTrue(any("Started job" in entry for entry in logs.output))
         self.assertTrue(any("CSV export failed while publishing the Firefly configuration JSON (EACCES)" in entry for entry in logs.output))
-        self.assertTrue(any("CSV delivery failure for an account" in entry for entry in logs.output))
-        self.assertTrue(any("status failed; retry scheduled" in entry for entry in logs.output))
+        self.assertTrue(any("Run 1: Account 1 of 1: CSV export failed while publishing" in entry for entry in logs.output))
+        self.assertTrue(any("Sync: success. Delivery: failed. Error: DELIVERY_FAILED. Retry scheduled" in entry
+                            for entry in logs.output))
         self.assertTrue(all("test failure detail" not in entry and "bank-one" not in entry for entry in logs.output))
         snapshot = self.db.snapshot()
         self.assertEqual(snapshot["jobs"][0]["state"], "queued")
@@ -377,7 +378,8 @@ class ServiceTests(unittest.TestCase):
             "transactions.0.private-key": ["private-key"],
         }}
         job_id = self.db.snapshot()["jobs"][0]["id"]
-        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=rejected):
+        with self.assertLogs("connector.worker", level="ERROR") as logs, \
+                patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=rejected) as write:
             self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
         response = self.admin.get(f"/api/jobs/{job_id}", base_url=BASE)
         self.assertEqual(response.status_code, 200)
@@ -390,8 +392,51 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("could not resolve the To account", result["diagnostic"])
         self.assertIn("To account name, tags", result["diagnostic"])
         self.assertTrue(any("HTTP 422" in entry["message"] for entry in detail["events"]))
+        self.assertTrue(any(f"Run {detail['run']['id']}: Account 1 of 1: {result['diagnostic']}" in entry
+                            for entry in logs.output))
         for secret in ("private-response-value", "private-tag", "private-key", "synthetic-token"):
             self.assertNotIn(secret, response.get_data(as_text=True))
+            self.assertNotIn(secret, "\n".join(logs.output))
+        self.assertTrue(result["has_failed_transaction"])
+        transaction_path = f"/api/account-results/{result['id']}/transaction"
+        self.assertEqual(self.app.test_client().get(transaction_path, base_url=BASE).status_code, 401)
+        self.assertEqual(self.webhook.get(transaction_path).status_code, 404)
+        payload = self.admin.get(transaction_path, base_url=BASE).json
+        self.assertEqual(payload, {"plaid": TX, "firefly": write.call_args.kwargs["json"]})
+        self.assertNotIn("synthetic-token", json.dumps(payload))
+        self.assertNotIn("failed_transaction", self.db.snapshot()["account_runs"][0])
+
+    def test_job_detail_distinguishes_duplicate_from_empty_description(self):
+        self.setup_bank()
+        self.post("/api/profiles", {"id": "person-one", "config": {"mode": "direct", "dry_run": False,
+            "firefly_url": "http://firefly.test", "firefly_token": "synthetic-token"}})
+        self.plaid.updates = [([{**TX, "merchant_name": "  ", "name": "Statement"}], [], [], "cursor-1")]
+        lookup, rejected = Mock(status_code=200), Mock(ok=False, status_code=422)
+        lookup.json.return_value = {"data": []}
+        job_id = self.db.snapshot()["jobs"][0]["id"]
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        for rejection, expected in [
+            ("Duplicate of transaction #185.", "detected a duplicate of Firefly transaction #185"),
+            ("The description field must have a value.", "requires a non-empty description"),
+            ("The description must not be greater than 1000 characters.", "rejected the description length"),
+        ]:
+            with self.subTest(rejection=rejection):
+                rejected.json.return_value = {"errors": {"transactions.0.description": [rejection]}}
+                with self.db.connect() as conn:
+                    conn.execute("UPDATE jobs SET available=0 WHERE id=?", (job_id,))
+                with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=rejected) as post:
+                    self.assertTrue(worker.run_once())
+                submitted = post.call_args.kwargs["json"]
+                self.assertEqual(submitted["transactions"][0]["description"], "Statement")
+                self.assertTrue(submitted["error_if_duplicate_hash"])
+                detail = self.admin.get(f"/api/jobs/{job_id}", base_url=BASE).json
+                outcome = detail["account_results"][0]
+                self.assertIn(expected, outcome["diagnostic"])
+                self.assertNotIn("Check description in the account mapping", outcome["diagnostic"])
+                self.assertEqual(outcome["counts"]["delivered"], 0)
+                self.assertTrue(any(expected in event["message"] for event in detail["events"]))
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM batches").fetchone()[0], "pending")
 
     def test_dry_run_does_not_advance_or_deliver(self):
         self.setup_bank(dry_run=True)
@@ -401,6 +446,37 @@ class ServiceTests(unittest.TestCase):
             self.assertIsNone(store.seen("plaid:bank-one:tx-1"))
         self.assertEqual(self.db.snapshot()["runs"][0]["status"], "dry_run")
         self.assertFalse((self.root / "exports").exists())
+
+    def test_pull_run_transactions_are_private_paginated_and_pruned_with_run(self):
+        self.setup_bank(dry_run=True)
+        added = [{**TX, "transaction_id": f"tx-{i}", "name": "Synthetic statement entry"} for i in range(51)]
+        modified = {**TX, "transaction_id": "modified-fixture", "merchant_name": "Updated merchant"}
+        removed = {"transaction_id": "removed-fixture", "account_id": "checking"}
+        self.plaid.updates = [(added, [modified], [removed], "private-cursor-fixture")]
+        self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
+        run_id = self.db.snapshot()["runs"][0]["id"]
+        path = f"/api/runs/{run_id}/transactions"
+        self.assertEqual(self.app.test_client().get(path, base_url=BASE).status_code, 401)
+        self.assertEqual(self.webhook.get(path).status_code, 404)
+        response = self.admin.get(path, base_url=BASE)
+        first = response.json
+        self.assertEqual(first["pulls"][0]["kind"], "dry_run")
+        self.assertEqual(first["total"], 53)
+        self.assertEqual(len(first["transactions"]), 50)
+        self.assertEqual(first["transactions"][0]["details"], added[0])
+        self.assertNotIn("private-cursor-fixture", response.get_data(as_text=True))
+        self.assertNotIn("Synthetic statement entry", json.dumps(self.db.snapshot()))
+        last = self.admin.get(path + "?page=2", base_url=BASE).json
+        self.assertEqual([(row["change"], row["details"]) for row in last["transactions"]],
+                         [("added", added[-1]), ("modified", modified), ("removed", removed)])
+        with self.db.connect() as conn:
+            self.assertNotIn("Synthetic statement entry", conn.execute("SELECT payload FROM run_transactions").fetchone()[0])
+            self.assertEqual(conn.execute("SELECT count(*) FROM batches").fetchone()[0], 0)
+            conn.execute("UPDATE runs SET finished=1 WHERE id=?", (run_id,))
+        self.assertEqual(self.post("/api/maintenance", {"history_days": 7}).status_code, 200)
+        self.assertEqual(self.admin.get(path, base_url=BASE).status_code, 404)
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM run_transactions").fetchone()[0], 0)
 
     def test_custom_csv_replay_preserves_cursor_and_records_each_batch_hash(self):
         self.setup_bank()
@@ -458,9 +534,11 @@ class ServiceTests(unittest.TestCase):
             "firefly_tag_templates": ["bank-%ACCOUNT_ALIAS%", "batch-%CURSOR_HASH%", "%DATE%_%TIME%", "batch-%CURSOR_HASH%"]}).status_code, 200)
         lookup = Mock(status_code=200)
         lookup.json.return_value = {"data": []}
-        written = Mock(ok=True)
+        written = Mock(ok=True, status_code=200)
         written.json.return_value = {"data": {"id": "1"}}
-        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
+        started = time.time()
+        with self.assertLogs("connector.worker", level="INFO") as logs, \
+                patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
             Worker(self.db, self.plaid, self.root / "exports").run_once()
         payload = post.call_args.kwargs["json"]["transactions"][0]
         self.assertEqual(payload["source_id"], "7")
@@ -468,6 +546,20 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(tags[:2], ["bank-Checking account", "batch-tag-hash"])
         self.assertEqual(len(tags), 3)
         self.assertRegex(tags[2], r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+        tag_calls = post.call_args_list[:-1]
+        self.assertEqual([call.kwargs["json"]["tag"] for call in tag_calls], tags)
+        for call in tag_calls:
+            self.assertTrue(call.args[0].endswith("/api/v1/tags"))
+            self.assertIn(call.kwargs["json"]["date"],
+                          {time.strftime("%Y-%m-%d", time.gmtime(t)) for t in (started, time.time())})
+        worker_log = "\n".join(logs.output)
+        self.assertIn("Checking bank authorization with Plaid", worker_log)
+        self.assertIn("Plaid changes: 1 added, 0 modified, 0 removed", worker_log)
+        self.assertIn("Checking changes against the ledger and Firefly (1 of 1)", worker_log)
+        self.assertIn("Delivering transactions to Firefly (1 of 1)", worker_log)
+        self.assertIn("1 delivered, 0 need review", worker_log)
+        for private_value in ("synthetic-token", "tx-1", "Checking account", "Test merchant"):
+            self.assertNotIn(private_value, worker_log)
 
     def test_direct_profile_maps_firefly_payload_and_renders_per_transaction_tags(self):
         self.setup_bank()
@@ -500,12 +592,26 @@ class ServiceTests(unittest.TestCase):
                     "personal_finance_category": {"primary": "FOOD"}, "original_description": "Bank memo", "payment_channel": "online"}
         refund = {**TX, "transaction_id": "refund", "name": "Refund", "merchant_name": None, "amount": -5}
         self.plaid.updates = [([purchase, refund], [], [], "cursor-direct")]
-        lookup, written = Mock(status_code=200), Mock(ok=True)
+        lookup, tags_page, next_tags_page = (Mock(status_code=200) for _ in range(3))
+        written = Mock(ok=True, status_code=200)
         lookup.json.return_value = {"data": []}
+        tags_page.json.return_value = {"data": [], "meta": {"pagination": {"total_pages": 2}}}
+        next_tags_page.json.return_value = {"data": [{"attributes": {"tag": "Daily", "date": "2020-01-01"}}]}
         written.json.return_value = {"data": {"id": "1"}}
-        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
+        def firefly_get(url, *, params, **kwargs):
+            if url.endswith("/api/v1/tags"):
+                return {1: tags_page, 2: next_tags_page}[params["page"]]
+            return lookup
+
+        with patch("requests.Session.get", side_effect=firefly_get) as get, \
+                patch("requests.Session.post", return_value=written) as post:
             self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
-        first, second = [call.kwargs["json"]["transactions"][0] for call in post.call_args_list]
+        tag_reads = [call for call in get.call_args_list if call.args[0].endswith("/api/v1/tags")]
+        self.assertEqual([call.kwargs["params"]["page"] for call in tag_reads], [1, 2])
+        first, second = [call.kwargs["json"]["transactions"][0] for call in post.call_args_list
+                         if call.args[0].endswith("/api/v1/transactions")]
+        new_tags = [call.kwargs["json"]["tag"] for call in post.call_args_list if call.args[0].endswith("/api/v1/tags")]
+        self.assertEqual(new_tags, list(dict.fromkeys(first["tags"][1:] + second["tags"][1:])))
         with self.db.connect() as conn:
             batch = conn.execute("SELECT id,created FROM batches").fetchone()
         batch_date = time.strftime("%Y-%m-%d", time.gmtime(batch["created"]))
@@ -585,6 +691,8 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(snapshot["runs"][0]["error_code"], "DIRECT_DESCRIPTION_MISSING")
             self.assertEqual(snapshot["account_runs"][0]["counts"]["delivered"], 2)
             self.assertEqual(snapshot["account_runs"][0]["review_external_id"], "plaid:bank-one:incomplete")
+            result_id = snapshot["account_runs"][0]["id"]
+            self.assertEqual(self.db.failed_transaction(result_id), {"plaid": incomplete, "firefly": None})
             with self.db.connect() as conn:
                 self.assertEqual(conn.execute("SELECT state FROM batches").fetchone()[0], "pending")
 
@@ -646,6 +754,11 @@ class ServiceTests(unittest.TestCase):
             destination.store.side_effect = SyncError("synthetic Firefly failure")
             worker.run_once()
             self.assertEqual(self.plaid.fetches, [None, None])
+            replay_run = self.db.snapshot()["runs"][0]["id"]
+            replay_history = self.db.run_transactions(replay_run, 1)
+            self.assertEqual([pull["kind"] for pull in replay_history["pulls"]], ["replay"])
+            self.assertEqual([row["details"]["transaction_id"] for row in replay_history["transactions"]],
+                             ["tx-1", "retained", "older"])
             with self.db.connect() as conn:
                 self.assertEqual(conn.execute("SELECT cursor FROM cursors").fetchone()[0], "live-before")
                 conn.execute("UPDATE jobs SET available=0")
@@ -654,6 +767,11 @@ class ServiceTests(unittest.TestCase):
 
         self.assertEqual(created, [missing, "plaid:bank-one:late-old"])
         self.assertEqual(self.plaid.fetches, [None, None, "live-before"])
+        catchup_run = self.db.snapshot()["runs"][0]["id"]
+        catchup_history = self.db.run_transactions(catchup_run, 1)
+        self.assertEqual([pull["kind"] for pull in catchup_history["pulls"]], ["sync"])
+        self.assertEqual([(row["change"], row["details"]["transaction_id"]) for row in catchup_history["transactions"]],
+                         [("added", "late-old"), ("removed", "removed")])
         with Store(self.db.path) as store:
             self.assertEqual(store.cursor("bank-one"), "live-after")
             self.assertEqual(store.seen("plaid:bank-one:removed")[1], "review_removed")
@@ -928,9 +1046,9 @@ class PaginationTests(unittest.TestCase):
         progress = []
         self.assertEqual(client.fetch("synthetic", "initial", report=progress.append), ([], [], [], "done"))
         self.assertEqual(cursors, ["initial", "page", "initial"])
-        self.assertEqual(progress, ["Fetched transaction page 1 from Plaid.",
+        self.assertEqual(progress, ["Fetched transaction page 1 from Plaid: 1 added, 0 modified, 0 removed.",
             "Plaid changed the results during pagination. The partial pull was discarded.",
-            "Fetched transaction page 1 from Plaid."])
+            "Fetched transaction page 1 from Plaid: 0 added, 0 modified, 0 removed."])
 
 
 if __name__ == "__main__":

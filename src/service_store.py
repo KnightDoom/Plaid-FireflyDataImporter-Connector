@@ -103,6 +103,14 @@ class Database:
                     status TEXT NOT NULL, error_code TEXT, request_id TEXT,
                     sync_status TEXT, delivery_status TEXT, attempt INTEGER);
                 CREATE INDEX IF NOT EXISTS runs_by_job ON runs(job_id);
+                CREATE TABLE IF NOT EXISTS run_pulls (
+                    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL, fetched_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS run_pulls_by_run ON run_pulls(run_id);
+                CREATE TABLE IF NOT EXISTS run_transactions (
+                    id INTEGER PRIMARY KEY, pull_id INTEGER NOT NULL REFERENCES run_pulls(id) ON DELETE CASCADE,
+                    change TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS run_transactions_by_pull ON run_transactions(pull_id);
                 CREATE TABLE IF NOT EXISTS run_events (
                     id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                     at REAL NOT NULL, message TEXT NOT NULL);
@@ -110,7 +118,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS account_runs (
                     id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
                     account_id TEXT NOT NULL, status TEXT NOT NULL, counts TEXT NOT NULL,
-                    error_code TEXT, output_path TEXT, review_external_id TEXT, diagnostic TEXT);
+                    error_code TEXT, output_path TEXT, review_external_id TEXT, diagnostic TEXT, failed_transaction TEXT);
                 CREATE INDEX IF NOT EXISTS account_runs_by_run ON account_runs(run_id);
                 CREATE TABLE IF NOT EXISTS receipts (
                     digest TEXT PRIMARY KEY, received REAL NOT NULL, item_id TEXT,
@@ -138,7 +146,7 @@ class Database:
                     db.execute(f"ALTER TABLE batches ADD COLUMN {column} {declaration}")
             for table, columns in (("jobs", {"triggered_at": "REAL", "cancel_requested": "REAL"}),
                                    ("runs", {"sync_status": "TEXT", "delivery_status": "TEXT", "attempt": "INTEGER"}),
-                                   ("account_runs", {"review_external_id": "TEXT", "diagnostic": "TEXT"})):
+                                   ("account_runs", {"review_external_id": "TEXT", "diagnostic": "TEXT", "failed_transaction": "TEXT"})):
                 existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
                 for column, declaration in columns.items():
                     if column not in existing:
@@ -252,6 +260,42 @@ class Database:
         if job["again"]:
             self.enqueue(job["bank_key"], "coalesced_webhook", db)
 
+    def encrypt_run_transactions(self, updates):
+        return [(change, self.encrypt(tx))
+                for change, rows in zip(("added", "modified", "removed"), updates[:3])
+                for tx in rows]
+
+    def record_run_pull(self, db, run_id, kind, fetched_at, transactions):
+        pull_id = db.execute("INSERT INTO run_pulls(run_id,kind,fetched_at) VALUES (?,?,?)",
+                             (run_id, kind, fetched_at)).lastrowid
+        db.executemany("INSERT INTO run_transactions(pull_id,change,payload) VALUES (?,?,?)",
+                       ((pull_id, change, payload) for change, payload in transactions))
+
+    def run_transactions(self, run_id, page):
+        page_size = 50
+        with self.connect() as db:
+            db.execute("BEGIN")
+            run = db.execute("SELECT id,bank_key,trigger,started,status FROM runs WHERE id=?", (run_id,)).fetchone()
+            if run is None:
+                return None
+            pulls = [dict(row) for row in db.execute("""SELECT run_pulls.id,kind,fetched_at,count(run_transactions.id) AS total
+                FROM run_pulls LEFT JOIN run_transactions ON run_transactions.pull_id=run_pulls.id
+                WHERE run_pulls.run_id=? GROUP BY run_pulls.id ORDER BY run_pulls.id""", (run_id,))]
+            total = sum(pull["total"] for pull in pulls)
+            page = min(page, max(1, (total + page_size - 1) // page_size))
+            rows = db.execute("""SELECT run_transactions.id,pull_id,change,payload
+                FROM run_pulls JOIN run_transactions ON run_transactions.pull_id=run_pulls.id
+                WHERE run_pulls.run_id=? ORDER BY run_pulls.id,run_transactions.id LIMIT ? OFFSET ?""",
+                (run_id, page_size, (page - 1) * page_size)).fetchall()
+        return {"run": dict(run), "pulls": pulls, "page": page, "page_size": page_size, "total": total,
+                "transactions": [{"id": row["id"], "pull_id": row["pull_id"], "change": row["change"],
+                                  "details": self.decrypt(row["payload"])} for row in rows]}
+
+    def failed_transaction(self, account_result_id):
+        with self.connect() as db:
+            row = db.execute("SELECT failed_transaction FROM account_runs WHERE id=?", (account_result_id,)).fetchone()
+        return self.decrypt(row["failed_transaction"]) if row and row["failed_transaction"] else None
+
     def job_detail(self, job_id, run_id=None):
         with self.connect() as db:
             db.execute("BEGIN")
@@ -274,8 +318,9 @@ class Database:
             if run:
                 events = [dict(row) for row in db.execute("""SELECT at,message FROM run_events
                     WHERE run_id=? ORDER BY id""", (run["id"],))]
-                account_results = [dict(row) for row in db.execute("""SELECT account_id,status,counts,error_code,
-                    output_path,review_external_id,diagnostic FROM account_runs WHERE run_id=? ORDER BY id""", (run["id"],))]
+                account_results = [dict(row) for row in db.execute("""SELECT id,account_id,status,counts,error_code,
+                    output_path,review_external_id,diagnostic,failed_transaction IS NOT NULL AS has_failed_transaction
+                    FROM account_runs WHERE run_id=? ORDER BY id""", (run["id"],))]
                 for row in account_results:
                     row["counts"] = json.loads(row["counts"])
         return {
@@ -305,7 +350,9 @@ class Database:
             jobs = running_jobs + [row for row in recent_jobs if row["id"] not in running_ids]
             history["jobs"] = [dict(row) for row in jobs[:200]]
             history["account_runs"] = [dict(row) for row in db.execute("""
-                SELECT account_runs.*, jobs.triggered_at FROM account_runs
+                SELECT account_runs.id,run_id,account_id,account_runs.status,counts,account_runs.error_code,
+                    output_path,review_external_id,diagnostic,failed_transaction IS NOT NULL AS has_failed_transaction,
+                    jobs.triggered_at FROM account_runs
                 JOIN runs ON runs.id = account_runs.run_id
                 LEFT JOIN jobs ON jobs.id = runs.job_id
                 ORDER BY account_runs.id DESC LIMIT 200

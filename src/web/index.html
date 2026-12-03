@@ -112,12 +112,29 @@
           <h3 id="job-accounts-heading">Delivery by account</h3>
           <div id="job-accounts" class="scroll" role="region" aria-labelledby="job-accounts-heading" tabindex="0"></div>
         </section>
-        <div id="job-log" class="scroll" role="region" aria-label="Job progress log" tabindex="0" hidden>
-          <ol id="job-events"></ol>
-        </div>
+        <section id="job-log-section" hidden>
+          <h3 id="job-log-heading">Run log</h3>
+          <div id="job-log" class="scroll" role="region" aria-labelledby="job-log-heading" tabindex="0">
+            <ol id="job-events"></ol>
+          </div>
+        </section>
         <button id="cancel-job" type="button" class="danger" hidden>Cancel job</button>
       </dialog>
-      <details class="panel activity-panel"><summary id="runs-heading">Pull runs</summary><p>Data sync and delivery are tracked separately. For partial delivery, check the account results below.</p><div id="runs" class="scroll" role="region" aria-labelledby="runs-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="runs-heading">Pull runs</summary><p>Select a run number to see the transactions Plaid returned. For delivery outcomes, check the account results below.</p><div id="runs" class="scroll" role="region" aria-labelledby="runs-heading" tabindex="0"></div></details>
+      <dialog id="run-transaction-dialog" aria-labelledby="run-transaction-title">
+        <div class="job-dialog-heading">
+          <h2 id="run-transaction-title">Pull run transactions</h2>
+          <form method="dialog"><button class="secondary" autofocus>Close</button></form>
+        </div>
+        <p id="run-transaction-context" class="help"></p>
+        <p id="run-transaction-status" role="status"></p>
+        <div id="run-transactions" class="scroll" role="region" aria-label="Retrieved transactions" tabindex="0" hidden></div>
+        <div class="toolbar">
+          <button type="button" class="secondary" id="run-transaction-refresh">Refresh transactions</button>
+          <button type="button" class="secondary" id="run-transaction-previous" hidden>Previous</button>
+          <button type="button" class="secondary" id="run-transaction-next" hidden>Next</button>
+        </div>
+      </dialog>
       <details class="panel activity-panel"><summary id="account-runs-heading">Account delivery results</summary><p>Trigger times use your browser’s timezone. CSV exports await confirmation from Data Importer.</p><div id="account-runs" class="scroll" role="region" aria-labelledby="account-runs-heading" tabindex="0"></div></details>
       <details class="panel activity-panel"><summary id="reviews-heading">Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll" role="region" aria-labelledby="reviews-heading" tabindex="0"></div></details>
       <details class="panel activity-panel"><summary id="sessions-heading">Link sessions</summary><div id="sessions" class="scroll" role="region" aria-labelledby="sessions-heading" tabindex="0"></div></details>

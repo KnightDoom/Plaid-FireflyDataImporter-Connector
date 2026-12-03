@@ -131,7 +131,7 @@
   text-decoration: underline;
   white-space: nowrap;
 }
-#job-dialog {
+#job-dialog, #run-transaction-dialog {
   width: min(52rem, calc(100% - 24px));
   max-height: calc(100% - 24px);
   padding: 18px;
@@ -141,7 +141,36 @@
   border-radius: 12px;
   overflow-wrap: anywhere;
 }
-#job-dialog::backdrop { background: #0008; }
+#job-dialog::backdrop, #run-transaction-dialog::backdrop { background: #0008; }
+#run-transactions {
+  max-height: min(34rem, 60vh);
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 0 12px;
+}
+#run-transactions h3 { margin: 12px 0 8px; }
+.run-transaction {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.run-transaction summary { margin: 0; }
+.run-transaction-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  font-size: .9rem;
+}
+.run-transaction-fields dt { font-weight: 600; }
+.run-transaction-fields dd { margin: 0; }
+.run-transaction pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--field);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .job-dialog-heading {
   display: flex;
   align-items: center;
@@ -154,9 +183,21 @@
 #job-attempt { width: auto; max-width: 100%; }
 #cancel-job { margin-top: 14px; }
 #job-account-results { margin: 14px 0; }
-#job-account-results h3 { margin: 0 0 8px; }
+#job-account-results h3, #job-log-heading { margin: 0 0 8px; }
 #job-accounts { max-height: min(18rem, 35vh); }
 #job-accounts td:last-child { white-space: pre-line; }
+.failed-transaction { margin-top: 8px; }
+.failed-transaction summary { margin: 0; }
+.failed-transaction pre {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0 10px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--field);
+}
 #job-log {
   max-height: min(22rem, 45vh);
   overscroll-behavior: contain;

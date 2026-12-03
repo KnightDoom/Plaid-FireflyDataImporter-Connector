@@ -100,7 +100,8 @@ class PlaidClient:
                 cursor = result["next_cursor"]
                 pages += 1
                 if report:
-                    report(f"Fetched transaction page {pages} from Plaid.")
+                    report(f"Fetched transaction page {pages} from Plaid: {len(result['added'])} added, "
+                           f"{len(result['modified'])} modified, {len(result['removed'])} removed.")
                 if not result["has_more"]:
                     return added, modified, removed, cursor
         raise PlaidFailure("PAGINATION_MUTATION", retryable=True)
@@ -323,6 +324,22 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         for connection in snapshot["connections"]:
             connection["default_export_directory"] = str(export_root / connection["key"])
         return jsonify(snapshot)
+
+    @app.get("/api/runs/<int:run_id>/transactions")
+    def pull_run_transactions(run_id):
+        if run_id > 2**63 - 1:
+            abort(404)
+        detail = db.run_transactions(run_id, max(1, request.args.get("page", 1, type=int)))
+        if detail is None:
+            abort(404)
+        return jsonify(detail)
+
+    @app.get("/api/account-results/<int:result_id>/transaction")
+    def failed_transaction(result_id):
+        detail = db.failed_transaction(result_id) if result_id <= 2**63 - 1 else None
+        if detail is None:
+            abort(404)
+        return jsonify(detail)
 
     @app.get("/api/jobs/<int:job_id>")
     def job_detail(job_id):

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from direct_profiles import OMIT_COUNTERPARTY, check_direct_profiles, direct_payload_overrides, direct_tags
+from direct_profiles import OMIT_COUNTERPARTY, check_direct_profiles, direct_payload_overrides, direct_source, direct_tags
 from export_format import cursor_hash, path_component, template_values
 
 LOG = logging.getLogger("plaid_firefly")
@@ -50,10 +50,11 @@ class DirectSourceError(SyncError):
 class DeliveryError(SyncError):
     """A delivery failure with a diagnostic safe to show in admin job history."""
 
-    def __init__(self, message, diagnostic=None, *, external_id=None):
+    def __init__(self, message, diagnostic=None, *, external_id=None, firefly_payload=None):
         super().__init__(message)
         self.diagnostic = diagnostic or message
         self.external_id = external_id
+        self.firefly_payload = firefly_payload
 
 
 FIREFLY_FIELDS = {
@@ -68,6 +69,23 @@ FIREFLY_FIELDS = {
 }
 
 
+def firefly_description_diagnostic(messages):
+    if not isinstance(messages, list):
+        return ""
+    for value in messages:
+        if not isinstance(value, str):
+            continue
+        if duplicate := re.fullmatch(r"Duplicate of transaction #([0-9]{1,19})\.?", value.strip(), re.I):
+            group_id = int(duplicate[1])
+            conflict = f"Firefly transaction #{group_id}" if group_id else "an existing Firefly transaction"
+            return f"Firefly detected a duplicate of {conflict}. Review the matching transaction before retrying."
+        if re.search(r"\b(?:is required|must have a value|must not be (?:empty|blank))\.?$", value.strip(), re.I):
+            return "Firefly requires a non-empty description. Check the Description sources in the Direct Mode Profile."
+        if re.search(r"\b(?:must not be greater than|may not be greater than|must not exceed) [0-9]+ characters\.?$", value.strip(), re.I):
+            return "Firefly rejected the description length. Choose a shorter Description source in the Direct Mode Profile."
+    return ""
+
+
 def firefly_write_diagnostic(response):
     status = response.status_code
     message = f"Firefly rejected the transaction (HTTP {status})."
@@ -79,11 +97,16 @@ def firefly_write_diagnostic(response):
         if isinstance(errors, dict):
             fields = {}
             unresolved_accounts = {}
+            description_reason = ""
             for key, messages in errors.items():
                 # Keep only API field names. Firefly can echo transaction values in its messages.
                 field = re.sub(r"^transactions\.\d+\.", "", key) if isinstance(key, str) else ""
                 if re.fullmatch(r"tags\.\d+", field):
                     field = "tags"
+                if field == "description":
+                    description_reason = firefly_description_diagnostic(messages)
+                    if description_reason:
+                        continue
                 if field in FIREFLY_FIELDS:
                     fields[field] = FIREFLY_FIELDS[field]
                 account = {"source_id": "From account", "source_name": "From account",
@@ -93,10 +116,14 @@ def firefly_write_diagnostic(response):
                     for value in messages
                 ):
                     unresolved_accounts[account] = None
+            if description_reason:
+                message += " " + description_reason
             if fields:
                 if unresolved_accounts:
                     message += " Firefly could not resolve the " + " or ".join(unresolved_accounts) + "."
                 return message + " Check " + ", ".join(fields.values()) + " in the account mapping or delivery profile."
+            if description_reason:
+                return message
         return message + " Firefly reported a validation error. Check the account mapping and delivery profile."
     hint = {
         401: "Check the Firefly API token.",
@@ -314,13 +341,16 @@ class Store:
 
 
 class Firefly:
-    def __init__(self, session: requests.Session, base_url: str, token: str, *, tags=(), direct_profiles=None, direct_tag_values=None):
+    def __init__(self, session: requests.Session, base_url: str, token: str, *, tags=(), direct_profiles=None,
+                 direct_tag_values=None, lease_guard=None):
         self.session = session
         self.url = base_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         self.tags = tags
         self.direct_profiles = direct_profiles or {}
         self.direct_tag_values = direct_tag_values
+        self.lease_guard = lease_guard
+        self.known_tags: set[str] | None = None
 
     def asset_accounts(self) -> list[dict[str, str]]:
         accounts = []
@@ -387,7 +417,7 @@ class Firefly:
             FIREFLY_LOG.warning("Firefly delivery requires a mapping rule for zero-value transactions.")
             raise DeliveryError("Zero-value transactions require an explicit mapping rule", external_id=ext_id)
         account_id = str(mapping["firefly_account_id"])
-        counterparty = display_name(tx)
+        counterparty = (direct_source(tx, "merchant_name", "") or direct_source(tx, "name", "") or "Unknown counterparty")[:200]
         currency = tx.get("iso_currency_code") or mapping.get("currency")
         if not currency:
             FIREFLY_LOG.warning("Firefly delivery requires a supported transaction currency or mapped account currency.")
@@ -432,29 +462,84 @@ class Firefly:
                 part["source_name"] = counterparty
         return part
 
+    def _load_tags(self, ext_id: str) -> set[str]:
+        tags: set[str] = set()
+        page = 1
+        while True:
+            try:
+                response = self.session.get(f"{self.url}/api/v1/tags", headers=self.headers,
+                                            params={"page": page, "limit": 100}, timeout=10, allow_redirects=False)
+            except requests.RequestException as exc:
+                raise DeliveryError("Could not reach Firefly to look up import tags.", external_id=ext_id) from exc
+            if response.status_code != 200:
+                raise DeliveryError(f"Firefly tag lookup returned HTTP {response.status_code}.", external_id=ext_id)
+            try:
+                payload = response.json()
+                entries = payload["data"]
+                if not isinstance(entries, list):
+                    raise ValueError
+                for entry in entries:
+                    name = entry["attributes"]["tag"]
+                    if not isinstance(name, str):
+                        raise ValueError
+                    tags.add(name)
+                if page >= int(payload.get("meta", {}).get("pagination", {}).get("total_pages", 1)):
+                    return tags
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                raise DeliveryError("Firefly returned an unreadable tag list.", external_id=ext_id) from exc
+            page += 1
+
+    def _ensure_tags(self, tags: list[str], ext_id: str) -> None:
+        if self.known_tags is None:
+            self.known_tags = self._load_tags(ext_id)
+        for tag in tags:
+            if tag in self.known_tags:
+                continue
+            if self.lease_guard:
+                self.lease_guard()
+            try:
+                response = self.session.post(f"{self.url}/api/v1/tags", headers=self.headers,
+                                             json={"tag": tag, "date": datetime.now(timezone.utc).date().isoformat()},
+                                             timeout=10, allow_redirects=False)
+            except requests.RequestException as exc:
+                raise DeliveryError("Could not reach Firefly to create an import tag.", external_id=ext_id) from exc
+            if 200 <= response.status_code < 300:
+                self.known_tags.add(tag)
+                continue
+            if response.status_code in (409, 422):
+                # Another delivery may have created the tag after the lookup.
+                self.known_tags = self._load_tags(ext_id)
+                if tag in self.known_tags:
+                    continue
+            raise DeliveryError(f"Firefly could not create an import tag (HTTP {response.status_code}).", external_id=ext_id)
+
     def store(self, tx: dict[str, Any], mapping: dict[str, Any], ext_id: str, *, direct_tag_values=None) -> str:
         part = self.transaction_payload(tx, mapping, ext_id, direct_tag_values=direct_tag_values)
+        if part.get("tags"):
+            self._ensure_tags(part["tags"], ext_id)
+            if self.lease_guard:
+                self.lease_guard()
+        payload = {"transactions": [part], "apply_rules": True, "error_if_duplicate_hash": True}
         try:
             response = self.session.post(f"{self.url}/api/v1/transactions", headers=self.headers,
-                                         json={"transactions": [part], "apply_rules": True,
-                                               "error_if_duplicate_hash": True}, timeout=45)
+                                         json=payload, timeout=45)
         except requests.RequestException as exc:
             # The write might already have reached Firefly. Caller must re-check by external_id.
             FIREFLY_LOG.warning("Firefly write failed (%s). The write outcome is uncertain.", type(exc).__name__)
             raise DeliveryError("Firefly write outcome uncertain; inspect/reconcile before retry",
                                 f"Firefly write failed ({type(exc).__name__}). The transaction may already exist in Firefly.",
-                                external_id=ext_id) from exc
+                                external_id=ext_id, firefly_payload=payload) from exc
         if not response.ok:
             FIREFLY_LOG.warning("Firefly write returned HTTP %d.", response.status_code)
             raise DeliveryError(f"Firefly rejected a transaction with HTTP {response.status_code}",
-                                firefly_write_diagnostic(response), external_id=ext_id)
+                                firefly_write_diagnostic(response), external_id=ext_id, firefly_payload=payload)
         try:
             return firefly_group_id(response.json()["data"]["id"])
         except (KeyError, ValueError, TypeError) as exc:
             FIREFLY_LOG.warning("Firefly write returned an unreadable or incomplete response. The write outcome is uncertain.")
             raise DeliveryError("Firefly write response could not be verified",
                                 "Firefly returned an unreadable write response. The transaction may already exist in Firefly.",
-                                external_id=ext_id) from exc
+                                external_id=ext_id, firefly_payload=payload) from exc
 
 
 def firefly_group_id(value) -> str:
@@ -824,10 +909,10 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                  balance_history: BalanceHistoryExporter | None = None,
                  updates: tuple | None = None, advance_cursor: bool = True,
                  start_date: str | None = None, lease_guard=None, reexport_csv: bool = False,
-                 restore_missing: bool = False) -> tuple[int, int]:
+                 restore_missing: bool = False, report_delivery=None) -> tuple[int, int]:
     item_key = item["key"]
     if not item_key.replace("-", "").replace("_", "").isalnum():
-        raise SyncError("Item key should contain only letters, numbers, '_' or '-'")
+        raise DeliveryError("Item key should contain only letters, numbers, '_' or '-'")
     old_cursor = store.cursor(item_key)
     added, modified, removed, new_cursor = (updates if updates is not None else
         fetch_updates(session, item, client_id, secret, host, old_cursor))
@@ -843,7 +928,7 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
         try:
             date.fromisoformat(cutoff)
         except ValueError as exc:
-            raise SyncError("IMPORT_START_DATE must be YYYY-MM-DD") from exc
+            raise DeliveryError("IMPORT_START_DATE must be YYYY-MM-DD") from exc
     current = {tx["transaction_id"]: tx for tx in added}
     current.update({tx["transaction_id"]: tx for tx in modified})
     removed_ids = {r["transaction_id"] for r in removed}
@@ -852,14 +937,17 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
     candidate: dict[str, list[dict]] = {}
     review = 0
     verify_destination = restore_missing and not dry_run and exporter is None
-    for tx in current.values():
+    for position, tx in enumerate(current.values(), 1):
+        if report_delivery and not dry_run and exporter is None:
+            report_delivery("Checking changes against the ledger and Firefly", position, len(current))
         if tx.get("pending") or (cutoff and tx["date"] < cutoff):
             continue
         a_id = tx["account_id"]
         if a_id in ignored:
             continue
         if a_id not in accounts:
-            raise SyncError("Plaid returned a posted transaction from an unmapped account; cursor not advanced")
+            raise DeliveryError("Plaid returned a posted transaction from an unmapped account. Check the account mapping.",
+                                external_id=external_id(item_key, tx["transaction_id"]))
         if tx.get("unofficial_currency_code"):
             raise DeliveryError("Unofficial currency requires an explicit conversion rule",
                                 external_id=external_id(item_key, tx["transaction_id"]))
@@ -910,9 +998,11 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
             imported += len(txs)
             continue
         if exporter is None:
-            for tx in txs:
+            for position, tx in enumerate(txs, 1):
                 if lease_guard:
                     lease_guard()
+                if report_delivery:
+                    report_delivery("Delivering transactions to Firefly", position, len(txs))
                 ext_id = tx["_external_id"]
                 # Check again when doing writes to survive partial previous attempts.
                 existing = firefly.find(ext_id)

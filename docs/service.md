@@ -323,15 +323,21 @@ uses the saved account alias and the Plaid posted date. `%ACCOUNT_NAME%` uses
 the mapped Firefly account name or the Plaid account name when available.
 `%DATE%`, `%TIME%`, and `%BATCH_ID%` identify the worker batch.
 Profile tags are added to any bank-level tags for new writes.
+Direct delivery sets the Firefly tag Date to the UTC date when it creates
+an import tag. Existing tags keep their saved date.
 
 ## History, balances and CSV semantics
 
-Follow the three roles with `docker compose logs -f admin webhook worker`.
+From the Compose project directory, view recent worker logs with
+`docker compose logs --tail=200 worker` or follow them with
+`docker compose logs -f worker`. The run number identifies the attempt.
 The admin and webhook roles log `Ready` after opening the database and binding
 their listeners. The worker logs its startup, emits a heartbeat about once a
-minute when idle, and logs each job’s start and outcome. A heartbeat confirms
-that the worker loop reached the database. It can be delayed while a job is in
-progress. To confirm that webhooks are reaching the service and imports are
+minute when idle, and logs each job’s attempt, Plaid pull, delivery phase,
+per-account counts, elapsed time, and scheduled retry. During direct delivery,
+it logs the current transaction position when each phase starts and about
+every ten seconds as transactions advance. Transaction payloads are available
+in the admin view. To confirm that webhooks are reaching the service and imports are
 completing, check **Verified webhook receipts** and **Account delivery results**
 under **Activity & results**.
 
@@ -359,8 +365,17 @@ Use **Refresh activity** to fetch the latest results while keeping your open
 sections and unsaved account mapping edits in place.
 Each activity section scrolls independently when its results exceed the
 available space. The **Jobs** list shows running jobs first.
-Select a job number to see its worker log and per-account delivery results,
-including Firefly rejections and file export diagnostics from that attempt.
+Under **Pull runs**, select a run number to browse the transaction changes Plaid
+returned in that run, then expand an entry to see its fields. The worker records
+added, modified, and removed entries, including dry runs and replay pulls.
+Transaction history is encrypted in SQLite and pruned with the run. Runs created
+before transaction capture have no saved list.
+Under **Jobs**, select a job number to open its **Run log** and **Delivery by account**.
+Account failures include the same diagnostic as the worker log, such as a
+Firefly validation error or a failed file export step.
+Expand **Transaction details** on a transaction-specific failure to inspect the
+Plaid record and, if a write was attempted, the Firefly request body. These
+snapshots are encrypted and pruned with their account delivery results.
 Use **Run attempt** to open an earlier attempt after a retry. While
 a job is queued or running, the detail view refreshes every two seconds.
 Use **Cancel job** in the detail view to cancel queued work or request that

@@ -36,6 +36,13 @@ class RecoveryTests(unittest.TestCase):
 
     def test_sqlite_snapshot_and_restore_rekeys_and_revokes_sessions(self):
         self.setup_bank()
+        with self.db.connect(True) as conn:
+            run_id = conn.execute("INSERT INTO runs(bank_key,trigger,started,status) VALUES ('bank-one','test',1,'success')").lastrowid
+            transactions = self.db.encrypt_run_transactions(([{"transaction_id": "backup-test"}], [], [], "private-cursor"))
+            self.db.record_run_pull(conn, run_id, "sync", 1, transactions)
+            failed = {"plaid": {"transaction_id": "backup-test"}, "firefly": None}
+            result_id = conn.execute("""INSERT INTO account_runs(run_id,account_id,status,counts,failed_transaction)
+                VALUES (?,'checking','failed','{}',?)""", (run_id, self.db.encrypt(failed))).lastrowid
         snapshot = sqlite_snapshot(self.db, self.root / "export.sqlite")
         with sqlite3.connect(snapshot) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM auth_sessions").fetchone()[0], 0)
@@ -48,6 +55,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(Path(safety).exists())
         restored = Database(target.path, key)
         self.assertEqual(restored.connection("bank-one")["access_token"], "synthetic-access-token")
+        self.assertEqual(restored.run_transactions(run_id, 1)["transactions"][0]["details"], {"transaction_id": "backup-test"})
+        self.assertEqual(restored.failed_transaction(result_id), failed)
         with restored.connect() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM auth_sessions").fetchone()[0], 0)
             self.assertFalse(conn.execute("SELECT 1 FROM profiles WHERE id='old'").fetchone())

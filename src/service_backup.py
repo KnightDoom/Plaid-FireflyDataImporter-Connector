@@ -20,11 +20,21 @@ from service_locking import service_lock
 MAX_BACKUP_BYTES = 256 * 1024 * 1024
 TABLES = {"cursors", "ledger", "balance_snapshots", "service_meta", "profiles", "connections",
     "link_sessions", "jobs", "batches", "runs", "account_runs", "receipts", "audit", "auth_sessions",
-    "login_limits", "oidc_states", "service_secrets", "batch_exports", "run_events"}
+    "login_limits", "oidc_states", "service_secrets", "batch_exports", "run_events", "run_pulls", "run_transactions"}
 ENCRYPTED_COLUMNS = [("profiles", "id", "config"), ("connections", "key", "token"),
     ("connections", "key", "config"), ("connections", "key", "metadata"),
-    ("link_sessions", "id", "token"), ("batches", "id", "payload"),
-    ("oidc_states", "digest", "payload"), ("service_secrets", "name", "value")]
+    ("link_sessions", "id", "token"), ("batches", "id", "payload"), ("run_transactions", "id", "payload"),
+    ("oidc_states", "digest", "payload"), ("service_secrets", "name", "value"),
+    ("account_runs", "id", "failed_transaction")]
+
+
+def encrypted_columns(conn, tables):
+    for table, primary, column in ENCRYPTED_COLUMNS:
+        if table not in tables:
+            continue
+        if table == "account_runs" and column not in {row[1] for row in conn.execute("PRAGMA table_info(account_runs)")}:
+            continue  # Older snapshots predate transaction failure capture.
+        yield table, primary, column
 
 
 def private_file(path):
@@ -174,11 +184,10 @@ def validate_snapshot(path, key):
         if not check or json.loads(cipher.decrypt(check[0].encode())) != {"valid": True}:
             raise ValueError("The source key does not match this database.")
         present = {name for kind, name, _ in objects if kind == "table"}
-        for table, primary, column in ENCRYPTED_COLUMNS:
-            if table in present:
-                for row in conn.execute(f"SELECT {column} FROM {table}"):
-                    if row[0]:
-                        json.loads(cipher.decrypt(row[0].encode()))
+        for table, _, column in encrypted_columns(conn, present):
+            for row in conn.execute(f"SELECT {column} FROM {table}"):
+                if row[0]:
+                    json.loads(cipher.decrypt(row[0].encode()))
 
 
 def restore_database(path, key, input_path, source_key=None, password=None, environment="sandbox"):
@@ -210,11 +219,10 @@ def restore_database(path, key, input_path, source_key=None, password=None, envi
         with contextlib.closing(sqlite3.connect(restored)) as conn:
             conn.execute("PRAGMA trusted_schema=OFF")
             present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            for table, primary, column in ENCRYPTED_COLUMNS:
-                if table in present:
-                    for record_id, value in conn.execute(f"SELECT {primary},{column} FROM {table}").fetchall():
-                        if value:
-                            conn.execute(f"UPDATE {table} SET {column}=? WHERE {primary}=?", (new_cipher.encrypt(old_cipher.decrypt(value.encode())).decode(), record_id))
+            for table, primary, column in encrypted_columns(conn, present):
+                for record_id, value in conn.execute(f"SELECT {primary},{column} FROM {table}").fetchall():
+                    if value:
+                        conn.execute(f"UPDATE {table} SET {column}=? WHERE {primary}=?", (new_cipher.encrypt(old_cipher.decrypt(value.encode())).decode(), record_id))
             conn.execute("UPDATE service_meta SET value=? WHERE key='key_check'", (new_cipher.encrypt(b'{"valid":true}').decode(),))
             scrub_sessions(conn)
             conn.execute("UPDATE jobs SET state='queued',lease_token=NULL,lease_until=NULL,available=? WHERE state='running'", (time.time(),))
