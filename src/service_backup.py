@@ -12,6 +12,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet
 
+from direct_profiles import missing_direct_profiles
 from service_migrate import decrypt_export, encrypt_export, import_document
 from service_store import Database, identifier
 from service_locking import service_lock
@@ -19,7 +20,7 @@ from service_locking import service_lock
 MAX_BACKUP_BYTES = 256 * 1024 * 1024
 TABLES = {"cursors", "ledger", "balance_snapshots", "service_meta", "profiles", "connections",
     "link_sessions", "jobs", "batches", "runs", "account_runs", "receipts", "audit", "auth_sessions",
-    "login_limits", "oidc_states", "service_secrets", "batch_exports"}
+    "login_limits", "oidc_states", "service_secrets", "batch_exports", "run_events"}
 ENCRYPTED_COLUMNS = [("profiles", "id", "config"), ("connections", "key", "token"),
     ("connections", "key", "config"), ("connections", "key", "metadata"),
     ("link_sessions", "id", "token"), ("batches", "id", "payload"),
@@ -105,19 +106,21 @@ def import_bundle(database, document, password, environment):
     profiles, connections = payload["profiles"], payload["connections"]
     if not isinstance(profiles, list) or not isinstance(connections, list):
         raise ValueError("Invalid configuration bundle.")
-    profile_ids, bank_keys = set(), set()
+    profile_configs, bank_keys = {}, set()
     for profile in profiles:
         identifier(profile["id"])
-        if profile["id"] in profile_ids:
+        if profile["id"] in profile_configs:
             raise ValueError("Duplicate profile.")
-        profile_ids.add(profile["id"])
         validate_profile(profile["config"])
+        profile_configs[profile["id"]] = profile["config"]
     for connection in connections:
         identifier(connection["key"])
-        if connection["key"] in bank_keys or connection["profile"] not in profile_ids or not connection.get("access_token"):
+        if connection["key"] in bank_keys or connection["profile"] not in profile_configs or not connection.get("access_token"):
             raise ValueError("Invalid connection ownership/key/token.")
         bank_keys.add(connection["key"])
         validate_mapping(connection, connection["accounts_metadata"])
+        if missing_direct_profiles(profile_configs[connection["profile"]], connection.get("accounts", {})):
+            raise ValueError("A restored account references an unavailable direct mode profile.")
         if connection.get("destination"):
             root = Path(os.getenv("EXPORT_ROOT", "/exports")).resolve()
             destination = Path(connection["destination"]).resolve()

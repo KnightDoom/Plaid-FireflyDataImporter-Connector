@@ -302,6 +302,28 @@ the target name already exists. Direct Firefly tags apply to new transactions.
 Check **Override cursor hash in exports and tags** to edit the hash. The field
 starts with the currently derived hash when no override is saved.
 
+## Direct mode profiles
+
+To customize direct delivery, open **Direct Mode Profiles** in **Profile &
+Firefly destination**. Add a named profile, select the Plaid sources for the
+Firefly fields, and save. With **Firefly API · direct import** selected, assign
+the saved profile under **Accounts & mappings** and save the mappings. The
+**Built-in mapping** option uses the connector defaults. New custom profiles
+require at least one Plaid source for **Description** and **Transaction date**.
+The worker tries those sources in order. If a transaction is still missing a
+description or valid date, its reference appears in **Account delivery results**
+and the batch stays pending. Add a fallback and sync again to retry the batch.
+**Notes** adds a labeled line for each populated
+source in the order shown. **Omit counterparty** leaves the optional withdrawal
+destination or deposit source out of the request. Firefly may assign its cash
+account for that side.
+
+Enter one tag template per line. For example, `%ACCOUNT_ALIAS%-%TRANSACTION_DATE%`
+uses the saved account alias and the Plaid posted date. `%ACCOUNT_NAME%` uses
+the mapped Firefly account name or the Plaid account name when available.
+`%DATE%`, `%TIME%`, and `%BATCH_ID%` identify the worker batch.
+Profile tags are added to any bank-level tags for new writes.
+
 ## History, balances and CSV semantics
 
 Follow the three roles with `docker compose logs -f admin webhook worker`.
@@ -335,6 +357,13 @@ audit. Times are stored in UTC and displayed using browser local time.
 Open a section to see its details. The view reloads activity when you open it.
 Use **Refresh activity** to fetch the latest results while keeping your open
 sections and unsaved account mapping edits in place.
+The **Jobs** list scrolls within its section and shows running jobs first.
+Select a job number to see its worker milestones and outcome, including after
+it finishes. Use **Run attempt** to open an earlier attempt after a retry. While
+a job is queued or running, the detail view refreshes every two seconds.
+Use **Cancel job** in the detail view to cancel queued work or request that
+the worker stop at its next checkpoint. A request already in flight may finish.
+Completed writes and staged batches are kept. A later sync can resume pending work.
 Hover over an underlined error code or move keyboard focus to it to see its
 meaning and suggested next steps. Keep the run number, request ID, or Link
 session ID handy when looking up the matching failure.

@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from export_format import cursor_hash, path_component
+from direct_profiles import OMIT_COUNTERPARTY, check_direct_profiles, direct_payload_overrides, direct_tags
+from export_format import cursor_hash, path_component, template_values
 
 LOG = logging.getLogger("plaid_firefly")
 FIREFLY_LOG = logging.getLogger("connector.firefly")
@@ -37,6 +38,12 @@ PLAID_HOSTS = {
 
 class SyncError(RuntimeError):
     pass
+
+
+class DirectSourceError(SyncError):
+    def __init__(self, code, external_id):
+        super().__init__(code)
+        self.external_id = external_id
 
 
 def required(name: str) -> str:
@@ -245,11 +252,13 @@ class Store:
 
 
 class Firefly:
-    def __init__(self, session: requests.Session, base_url: str, token: str, *, tags=()):
+    def __init__(self, session: requests.Session, base_url: str, token: str, *, tags=(), direct_profiles=None, direct_tag_values=None):
         self.session = session
         self.url = base_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         self.tags = tags
+        self.direct_profiles = direct_profiles or {}
+        self.direct_tag_values = direct_tag_values
 
     def asset_accounts(self) -> list[dict[str, str]]:
         accounts = []
@@ -304,7 +313,7 @@ class Firefly:
             raise SyncError("Firefly search response could not be verified") from exc
         return None
 
-    def store(self, tx: dict[str, Any], mapping: dict[str, Any], ext_id: str) -> str:
+    def transaction_payload(self, tx, mapping, ext_id, *, direct_tag_values=None):
         value = Decimal(str(tx["amount"]))
         if value == 0:
             FIREFLY_LOG.warning("Firefly delivery requires a mapping rule for zero-value transactions.")
@@ -317,16 +326,45 @@ class Firefly:
             raise SyncError("Missing supported ISO currency; configure account currency")
         part: dict[str, Any] = {
             "type": "withdrawal" if value > 0 else "deposit",
-            "date": tx["date"], "amount": amount_string(tx["amount"]),
+            "amount": amount_string(tx["amount"]),
             "currency_code": currency, "description": counterparty,
             "external_id": ext_id,
         }
-        if self.tags:
-            part["tags"] = self.tags
+        tags = self.tags
+        if profile_name := mapping.get("direct_profile"):
+            profile = self.direct_profiles.get(profile_name)
+            if profile is None:
+                raise SyncError("PROFILE_INCOMPLETE")
+            overrides, missing = direct_payload_overrides(tx, profile, counterparty)
+            if missing:
+                raise DirectSourceError(missing, ext_id)
+            counterparty = (None if profile.get("fields", {}).get("counterparty") == OMIT_COUNTERPARTY
+                            else overrides.pop("counterparty", counterparty))
+            try:
+                custom_tags = direct_tags(profile_name, profile.get("tag_templates", []),
+                                          direct_tag_values or self.direct_tag_values, tx)
+            except ValueError:
+                raise SyncError("PROFILE_INCOMPLETE") from None
+            if tag := overrides.pop("tags", ""):
+                custom_tags.append(tag)
+            tags = list(dict.fromkeys([*tags, *custom_tags]))
+            part.update(overrides)
+        if "date" not in part:
+            part["date"] = tx["date"]
+        if tags:
+            part["tags"] = tags
         if value > 0:
-            part.update(source_id=account_id, destination_name=counterparty)
+            part["source_id"] = account_id
+            if counterparty:
+                part["destination_name"] = counterparty
         else:
-            part.update(source_name=counterparty, destination_id=account_id)
+            part["destination_id"] = account_id
+            if counterparty:
+                part["source_name"] = counterparty
+        return part
+
+    def store(self, tx: dict[str, Any], mapping: dict[str, Any], ext_id: str, *, direct_tag_values=None) -> str:
+        part = self.transaction_payload(tx, mapping, ext_id, direct_tag_values=direct_tag_values)
         try:
             response = self.session.post(f"{self.url}/api/v1/transactions", headers=self.headers,
                                          json={"transactions": [part], "apply_rules": True,
@@ -766,6 +804,8 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                 continue
         # Authoritative search makes recovery safe when an earlier POST succeeded but sqlite did not update.
         if not verify_destination and not dry_run and exporter is None:
+            if lease_guard:
+                lease_guard()
             found = firefly.find(ext_id)
         if found:
             if not dry_run:
@@ -778,7 +818,17 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
     for account_id, txs in candidate.items():
         if lease_guard:
             lease_guard()
+        mapping = accounts[account_id]
+        direct_profile = mapping.get("direct_profile") if exporter is None else None
+        tag_options = {}
+        if direct_profile and firefly.direct_tag_values is None:
+            bank = {"key": item_key, "institution_name": item.get("institution_name"), "config": item}
+            batch = {"id": "legacy", "created": datetime.now(timezone.utc).timestamp()}
+            tag_options["direct_tag_values"] = template_values(bank, account_id, mapping, batch, new_cursor)
         if dry_run:
+            if direct_profile and firefly.direct_profiles.get(direct_profile, {}).get("version") == 2:
+                for tx in txs:
+                    firefly.transaction_payload(tx, mapping, tx["_external_id"], **tag_options)
             LOG.info("DRY RUN: would import %d transactions into mapped account", len(txs))
             imported += len(txs)
             continue
@@ -789,7 +839,9 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
                 ext_id = tx["_external_id"]
                 # Check again when doing writes to survive partial previous attempts.
                 existing = firefly.find(ext_id)
-                group = existing if existing else firefly.store(tx, accounts[account_id], ext_id)
+                if lease_guard and not existing:
+                    lease_guard()
+                group = existing if existing else firefly.store(tx, mapping, ext_id, **tag_options)
                 store.mark(ext_id, fingerprint(tx), "imported", group)
                 imported += 1
         else:
@@ -853,8 +905,10 @@ def main() -> int:
     keys = [item["key"] for item in items]
     if len(set(keys)) != len(keys):
         raise SyncError("Item keys must be unique")
+    direct_profiles = get_json_env("DIRECT_PROFILES_JSON", {}) if mode == "direct" else {}
+    check_direct_profiles(direct_profiles)
     with requests.Session() as session:
-        firefly = Firefly(session, required("FIREFLY_URL"), required("FIREFLY_TOKEN"))
+        firefly = Firefly(session, required("FIREFLY_URL"), required("FIREFLY_TOKEN"), direct_profiles=direct_profiles)
         destinations = get_json_env("IMPORTER_DESTINATIONS_JSON", {})
         balance_history = BalanceHistoryExporter(destinations) if record_balances and destinations else None
         if record_balances and balance_history is None:

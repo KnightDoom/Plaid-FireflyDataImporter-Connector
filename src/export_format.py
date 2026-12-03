@@ -23,12 +23,13 @@ def account_folder(account_id, alias=""):
     return f"account_{path_component(account_id)}" + (f"_{path_component(alias)}" if alias else "")
 
 
-def validate_template(template, *, filename=False, escape_percent=False):
+def validate_template(template, *, filename=False, escape_percent=False, extra_fields=()):
     if (not isinstance(template, str) or not template.strip() or len(template) > (200 if filename else 255)
             or any(not character.isprintable() for character in template)):
         raise ValueError("Enter a non-empty template with printable characters within the length limit.")
     pattern = CSV_TAG_TOKEN if escape_percent else TOKEN
-    if any(field and field.upper() not in FIELDS for field in pattern.findall(template)) or "%" in pattern.sub("", template):
+    if any(field and field.upper() not in FIELDS and field.upper() not in extra_fields
+           for field in pattern.findall(template)) or "%" in pattern.sub("", template):
         hint = " Use %% to pass a percent sign through to Data Importer." if escape_percent else ""
         raise ValueError("Use supported placeholders such as %DATE% and %CURSOR_HASH%." + hint)
     if filename and not re.fullmatch(r"[A-Za-z0-9._ -]+", TOKEN.sub("X", template)):

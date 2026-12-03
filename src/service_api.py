@@ -20,6 +20,7 @@ import requests
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from werkzeug.security import check_password_hash
 
+from direct_profiles import DIRECT_FIELDS, DIRECT_REQUIRED_SOURCES, DIRECT_SOURCES, DIRECT_TAG_FIELDS, check_direct_profiles, missing_direct_profiles
 from export_format import CONNECTION_EXPORT_FIELDS, validate_template
 from plaid_firefly import Firefly, SyncError, check_importer_profile, render_mock_importer_csv
 from service_migrate import MigrationConflict, MigrationError
@@ -75,11 +76,12 @@ class PlaidClient:
                 code in {"INSTITUTION_DOWN", "INSTITUTION_NOT_RESPONDING", "PRODUCT_NOT_READY"})
         return payload
 
-    def fetch(self, access_token, cursor):
+    def fetch(self, access_token, cursor, *, report=None):
         start = cursor
         for _ in range(4):
             added, modified, removed = [], [], []
             cursor = start
+            pages = 0
             while True:
                 payload = {"access_token": access_token, "count": 500}
                 if cursor:
@@ -88,12 +90,17 @@ class PlaidClient:
                     result = self.call("/transactions/sync", payload)
                 except PlaidFailure as error:
                     if error.code == "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION":
+                        if report:
+                            report("Plaid changed the results during pagination. The partial pull was discarded.")
                         break
                     raise
                 added.extend(result["added"])
                 modified.extend(result["modified"])
                 removed.extend(result["removed"])
                 cursor = result["next_cursor"]
+                pages += 1
+                if report:
+                    report(f"Fetched transaction page {pages} from Plaid.")
                 if not result["has_more"]:
                     return added, modified, removed, cursor
         raise PlaidFailure("PAGINATION_MUTATION", retryable=True)
@@ -120,8 +127,9 @@ def validate_profile(config):
     for name, profile in profiles.items():
         identifier(name)
         check_importer_profile(profile)
+    check_direct_profiles(config.get("direct_profiles", {}))
     for key in config:
-        if key not in {"mode", "firefly_url", "firefly_token", "importer_profiles", "dry_run", "import_start_date"}:
+        if key not in {"mode", "firefly_url", "firefly_token", "importer_profiles", "direct_profiles", "dry_run", "import_start_date"}:
             raise ValueError("Unknown profile configuration field.")
     if not isinstance(config.get("dry_run", True), bool):
         raise ValueError("dry_run must be true or false.")
@@ -147,6 +155,8 @@ def validate_mapping(config, metadata):
             validate_template(mapping["csv_custom_tag"], escape_percent=True)
         if mapping.get("importer_profile"):
             identifier(mapping["importer_profile"])
+        if "direct_profile" in mapping and mapping["direct_profile"] != "":
+            identifier(mapping["direct_profile"])
     aliases = config.get("account_aliases", {})
     if not isinstance(aliases, dict) or not aliases.keys() <= known or any(
         not isinstance(alias, str) or not alias.strip() or len(alias) > 80 or not alias.isprintable() for alias in aliases.values()
@@ -256,7 +266,9 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def bootstrap():
         return jsonify(authenticated=bool(request.admin_session), csrf=request.admin_session["csrf"] if request.admin_session else "",
             environment=client.environment, webhook_configured=bool(os.getenv("PLAID_WEBHOOK_URL")),
-            local_login=auth_mode in {"local", "both"}, sso_login=auth_mode in {"authentik", "both"})
+            local_login=auth_mode in {"local", "both"}, sso_login=auth_mode in {"authentik", "both"},
+            direct_fields=DIRECT_FIELDS, direct_sources=DIRECT_SOURCES, direct_tag_fields=DIRECT_TAG_FIELDS,
+            direct_required_sources=DIRECT_REQUIRED_SOURCES)
 
     def issue_session(response, method="local", identity="admin", expires=None, token=None, csrf=None):
         token, csrf = token or secrets.token_urlsafe(32), csrf or secrets.token_urlsafe(32)
@@ -312,6 +324,29 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             connection["default_export_directory"] = str(export_root / connection["key"])
         return jsonify(snapshot)
 
+    @app.get("/api/jobs/<int:job_id>")
+    def job_detail(job_id):
+        detail = db.job_detail(job_id, request.args.get("run", type=int))
+        if detail is None:
+            abort(404)
+        return jsonify(detail)
+
+    @app.post("/api/jobs/<int:job_id>/cancel")
+    def cancel_job(job_id):
+        with db.connect(True) as conn:
+            job = conn.execute("SELECT state,cancel_requested FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not job:
+                abort(404)
+            if job["state"] == "cancelled" or job["cancel_requested"] is not None:
+                return jsonify(ok=True)
+            if job["state"] not in {"queued", "running"}:
+                return jsonify(error="This job has already finished."), 409
+            now = time.time()
+            state = "cancelled" if job["state"] == "queued" else "running"
+            conn.execute("UPDATE jobs SET state=?,cancel_requested=?,again=0 WHERE id=?", (state, now, job_id))
+            conn.execute("INSERT INTO audit(at,action,target) VALUES (?,'cancel_job',?)", (now, str(job_id)))
+        return jsonify(ok=True)
+
     @app.post("/api/importer-profiles/check")
     def check_importer_profiles():
         try:
@@ -339,7 +374,7 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         config = data.get("config", {})
         try:
             validate_profile(config)
-        except SyncError as error:
+        except (SyncError, ValueError) as error:
             return jsonify(error=str(error)), 400
         renames = data.get("importer_renames", {})
         if not isinstance(renames, dict):
@@ -349,6 +384,12 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             previous = db.decrypt(row["config"]) if row else {}
             if row and not config.get("firefly_token"):
                 config["firefly_token"] = previous.get("firefly_token", "")
+            if "direct_profiles" in previous:
+                config.setdefault("direct_profiles", previous["direct_profiles"])
+            if previous.get("direct_profiles", {}).keys() - config.get("direct_profiles", {}).keys():
+                for bank in conn.execute("SELECT config FROM connections WHERE profile=? AND status!='disconnected'", (profile_id,)):
+                    if missing_direct_profiles(config, db.decrypt(bank["config"]).get("accounts", {})):
+                        return jsonify(error="Unassign the direct mode profile in Accounts & mappings before removing it."), 409
             if renames:
                 old_names = previous.get("importer_profiles", {})
                 new_names = config.get("importer_profiles", {})
@@ -416,6 +457,16 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         with db.connect(True) as conn:
             if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
                 abort(409)
+            current = conn.execute("SELECT config FROM connections WHERE key=?", (key,)).fetchone()
+            previous_accounts = db.decrypt(current["config"]).get("accounts", {})
+            for account, mapping in config["accounts"].items():
+                if "direct_profile" not in mapping and previous_accounts.get(account, {}).get("direct_profile"):
+                    mapping["direct_profile"] = previous_accounts[account]["direct_profile"]
+                if mapping.get("direct_profile") == "":
+                    del mapping["direct_profile"]
+            profile = conn.execute("SELECT config FROM profiles WHERE id=?", (connection["profile"],)).fetchone()
+            if missing_direct_profiles(db.decrypt(profile["config"]), config["accounts"]):
+                return jsonify(error="Select a saved direct mode profile or the built-in mapping."), 400
             conn.execute("UPDATE connections SET config=?,enabled=? WHERE key=?", (db.encrypt(config), int(bool(data.get("enabled", True))), key))
             job = None
             if not data.get("enabled", True):
@@ -602,7 +653,7 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def export():
         data = body()
         profile_id = identifier(data["profile"])
-        db.profile(profile_id)
+        profile = db.profile(profile_id)
         with db.connect() as conn:
             keys = [r[0] for r in conn.execute("SELECT key FROM connections WHERE profile=? AND environment=? AND status!='disconnected'", (profile_id, client.environment))]
         items = []
@@ -613,6 +664,8 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
                 "accounts_metadata": c["metadata"], **c["config"]})
         db.audit("sensitive_export", profile_id)
         document = dict(format="plaid-firefly-link", version=1, environment=client.environment, profile=profile_id, items=items)
+        if direct_profiles := profile["config"].get("direct_profiles"):
+            document["direct_profiles"] = direct_profiles
         if data.get("encrypted", True):
             from service_migrate import encrypt_export
             document = encrypt_export(document, data.get("password", ""))

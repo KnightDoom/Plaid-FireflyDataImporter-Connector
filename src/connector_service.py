@@ -204,7 +204,9 @@ def run_role(args):
         from service_api import PlaidClient
         config = {"mode": os.getenv("MODE", "direct"), "dry_run": os.getenv("DRY_RUN", "true").lower() == "true",
             "firefly_url": os.getenv("FIREFLY_URL", ""), "firefly_token": setting("FIREFLY_TOKEN"),
-            "importer_profiles": json.loads(os.getenv("IMPORTER_PROFILES_JSON", "{}")), "import_start_date": os.getenv("IMPORT_START_DATE", "")}
+            "importer_profiles": json.loads(os.getenv("IMPORTER_PROFILES_JSON", "{}")),
+            "direct_profiles": json.loads(os.getenv("DIRECT_PROFILES_JSON", "{}")),
+            "import_start_date": os.getenv("IMPORT_START_DATE", "")}
         count = import_document(database, {"profile": args.profile, "config": config,
             "document": {"PLAID_ENV": os.getenv("PLAID_ENV", "sandbox"), "PLAID_ITEMS_JSON": os.getenv("PLAID_ITEMS_JSON", "{}"),
                 "IMPORTER_DESTINATIONS_JSON": os.getenv("IMPORTER_DESTINATIONS_JSON", "{}")}}, PlaidClient().environment)

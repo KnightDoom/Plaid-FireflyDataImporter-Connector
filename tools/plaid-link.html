@@ -117,7 +117,10 @@
       for (const [id, mapping] of Object.entries(mappings)) if (!ignored.includes(id) && !Object.prototype.hasOwnProperty.call(accounts, id)) accounts[id] = mapping;
       return {...item, accounts, ignore_accounts:ignored};
     });
-    return {environment:document.environment, items};
+    const direct_profiles = document.direct_profiles;
+    if (direct_profiles !== undefined && (!direct_profiles || typeof direct_profiles !== "object" || Array.isArray(direct_profiles)))
+      throw new Error("Direct mode profiles must be a JSON object.");
+    return {environment:document.environment, items, direct_profiles};
   }
   async function read(source, password) {
     if (source.length > 8000000) throw new Error("Export is too large.");

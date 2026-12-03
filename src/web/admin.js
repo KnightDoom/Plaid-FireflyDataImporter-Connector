@@ -62,7 +62,9 @@ const errorHelp = {
   CONNECTION_DISABLED: "Sync is paused for this bank. Enable imports and save its mappings before retrying.",
   ENVIRONMENT_MISMATCH: "The bank connection and service use different Plaid environments. Check that the installation and connection are both Sandbox or both Production.",
   MAPPING_REQUIRED: "An account is unmapped or its destination settings are incomplete. Map each account or mark it ignored, then save the mappings. Check the importer profile or Firefly settings for mapped accounts.",
-  PROFILE_INCOMPLETE: "Delivery settings are missing or invalid. Check the assigned importer profile and export directory in CSV mode, or the Firefly URL and API token in direct mode.",
+  PROFILE_INCOMPLETE: "Delivery settings are missing or invalid. Check the assigned delivery profile and the CSV export or Firefly connection settings.",
+  DIRECT_DESCRIPTION_MISSING: "None of the selected Plaid sources supplied a description. Review the transaction and add a fallback source in its Direct Mode Profile, then sync again.",
+  DIRECT_DATE_MISSING: "None of the selected Plaid sources supplied a valid date. Review the transaction and add a fallback source in its Direct Mode Profile, then sync again.",
   DELIVERY_FAILED: "The worker could not deliver updates. Check its logs for the matching run number. Look for export directory, permission or disk-space errors in CSV mode, or Firefly connectivity and HTTP errors in direct mode.",
   LOCAL_PROCESSING_ERROR: "The worker hit an internal error during the sync. Check its container logs for the matching run and verify the SQLite and export volumes.",
   PLAID_UNAVAILABLE: "The connector could not complete the Plaid request. Check worker or admin logs for a network or TLS error, and check Plaid’s service status if it persists.",
@@ -122,6 +124,7 @@ function errorCodeMarkup(code) {
 const date = value => value ? new Date(value * 1000).toLocaleString() : "—";
 let csrf = "", state = null, selected = "", link = null, linkHandler = null, pendingFinish = null;
 let refreshing = null;
+let directFields = [], directSources = {}, directTagFields = [], directRequiredSources = {};
 let advancedImporterEdited = false;
 let fireflyAccounts = null;
 let reviewedImport = null;
@@ -158,7 +161,8 @@ function status(text, error = false, code = "") {
 }
 const runOutcomeLabels = {
   success: "Succeeded", failed: "Failed", awaiting_configuration: "Needs configuration",
-  not_run: "Not run", dry_run: "Dry run", already_staged: "Already staged"
+  not_run: "Not run", dry_run: "Dry run", already_staged: "Already staged", cancelled: "Cancelled",
+  interrupted_restore: "Interrupted by database restore"
 };
 const runOutcome = value => runOutcomeLabels[value] || "—";
 let runNoticeTimer, trackedJobs;
@@ -190,6 +194,7 @@ async function pollRunNotice(jobIds) {
       if (!job) return label + "Results unavailable";
       const active = job.state === "running" || job.state === "queued";
       pending ||= active;
+      if (active && job.cancel_requested) return label + "Cancellation requested…";
       if (job.state === "running") return label + "Running…";
       if (job.state === "cancelled") return label + "Cancelled";
       if (!run?.finished) return label + (active ? "Waiting for the worker…" : "Results unavailable");
@@ -220,17 +225,19 @@ async function api(path, data, download = false) {
   if (!response.ok) {
     if (state) logDebug("Admin request", `HTTP ${response.status}`);
     if (response.status === 401 && path !== "/api/login") showLogin();
-    throw Error(result.error || "Request failed.");
+    throw Object.assign(Error(result.error || "Request failed."), {status:response.status});
   }
   return result;
 }
 function showLogin() {
   hideHelp();
   dismissRunNotice();
+  $("job-dialog").close();
+  clearJobDetail();
   $("workspace").hidden = true; $("login-panel").hidden = false; $("logout").hidden = true;
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   $("import-password").value = ""; $("import-document").value = "";
-  for (const id of ["banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select","importer-profile-list"]) $(id).replaceChildren();
+  for (const id of ["banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select","importer-profile-list","direct-profile-list"]) $(id).replaceChildren();
   for (const id of ["profile-id","profile-name","profile-url","profile-start","profile-importers","export-password","recovery-input","recovery-password","recovery-import-password"]) $(id).value = "";
   debugLog.length = 0; renderDebugLog();
   fireflyAccounts = null; clearImportReview(); $("debug-state").value = ""; $("debug-state-preview").hidden = true;
@@ -261,9 +268,16 @@ function errorCell(code, detail = "", prefix = "") { return {errorCode:code, det
 function table(target, headers, rows) {
   const element = $(target);
   if (element.contains(helpTrigger)) hideHelp();
-  const cellMarkup = cell => cell && Object.hasOwn(cell, "errorCode")
-    ? escape(cell.prefix) + [errorCodeMarkup(cell.errorCode), escape(cell.detail)].filter(Boolean).join(" / ")
-    : escape(cell);
+  const cellMarkup = cell => {
+    if (cell && Object.hasOwn(cell, "errorCode")) {
+      return escape(cell.prefix) + [errorCodeMarkup(cell.errorCode), escape(cell.detail)].filter(Boolean).join(" / ");
+    }
+    if (cell && Object.hasOwn(cell, "jobId")) {
+      const id = escape(cell.jobId);
+      return `<button class="job-link" type="button" data-job-id="${id}" aria-label="View job ${id}">${id}</button>`;
+    }
+    return escape(cell);
+  };
   element.innerHTML = rows.length ? `<table><thead><tr>${headers.map(h => `<th scope="col">${escape(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${cellMarkup(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : '<p class="help">No records yet.</p>';
 }
 function profileValue() { if (!selected) throw Error("Create or select a profile first."); return selected; }
@@ -395,7 +409,8 @@ function importerCard(card, name, profile = importerDefaults(), originalName = "
   card.dataset.profileExtras = JSON.stringify(profileExtras);
   card.dataset.csvExtras = JSON.stringify(csvExtras);
   card.dataset.importerConfig = JSON.stringify(config);
-  card.innerHTML = `<div class="section-heading"><h4>Importer profile</h4>
+  card.open = true;
+  card.innerHTML = `<summary>${escape(name || "Importer profile")}</summary><div class="section-heading">
       <div class="button-row"><button type="button" class="secondary small" data-duplicate-importer aria-description="Copy the CSV layout and Firefly configuration into a new draft profile.">Duplicate profile</button><button type="button" class="secondary small" data-download-mock aria-description="Download two synthetic transactions formatted with this card’s CSV settings.">Download mock CSV</button><button type="button" class="secondary small" data-download-mock-json aria-description="Download a Firefly configuration with roles in CSV column order. Confirm the default asset account in Firefly.">Download mock JSON</button><button type="button" class="danger small" data-remove-importer aria-description="Remove this card from the draft. Review any bank mappings that use it before saving.">Remove profile</button></div></div>
     <div class="grid">
       <label>Profile name<input data-importer-name value="${escape(name)}" required pattern="[A-Za-z0-9_\\-]{1,80}" maxlength="80" placeholder="bank-chequing"></label>
@@ -410,10 +425,11 @@ function importerCard(card, name, profile = importerDefaults(), originalName = "
     </div>
     <details open><summary>CSV columns and headers</summary><div class="scroll"><table class="importer-columns"><thead><tr><th>CSV header</th><th>Connector field</th><th>Constant value</th><th></th></tr></thead><tbody></tbody></table></div>
       <button type="button" class="secondary small" data-add-column aria-description="Append a column to the CSV layout. Choose its connector field and header.">Add CSV column</button></details>
+    <details open><summary>Data Importer configuration</summary>
     <label>Choose a Firefly Data Importer configuration file<input data-importer-file type="file" accept=".json,application/json"></label>
     <label>Or paste the Firefly Data Importer configuration JSON<textarea data-importer-config rows="4" spellcheck="false" placeholder='Paste the JSON exported by Firefly Data Importer'>${Object.keys(config).length ? escape(JSON.stringify(config, null, 2)) : ""}</textarea></label>
     <div class="button-row"><button type="button" class="secondary small" data-check-config aria-description="Compare the pasted Firefly JSON with the current CSV layout and format settings.">Check configuration</button><button type="button" class="secondary small" data-load-config aria-description="Validate the JSON, attach it to this draft and apply its date, delimiter and header settings.">Load configuration</button></div>
-    <p class="help importer-result" data-config-result role="status"></p>`;
+    <p class="help importer-result" data-config-result role="status"></p></details>`;
   columns.forEach(column => addImporterColumn(card, column));
 }
 function readImporterCsv(card) {
@@ -515,9 +531,110 @@ function renderImporterProfiles(profiles) {
   const list = $("importer-profile-list"); list.replaceChildren();
   const saved = state.profiles.find(profile => profile.id === $("profile-id").value)?.config.importer_profiles || {};
   for (const [name, profile] of Object.entries(profiles)) {
-    const card = document.createElement("article"); importerCard(card, name, profile, Object.hasOwn(saved, name) ? name : ""); list.append(card);
+    const card = document.createElement("details"); importerCard(card, name, profile, Object.hasOwn(saved, name) ? name : ""); list.append(card);
   }
 }
+function directOptions(target, group, selected) {
+  return Object.entries(directSources[group])
+    .filter(([value]) => target !== "description" || value !== "description")
+    .map(([value, label]) => `<option value="${escape(value)}"${selected === value ? " selected" : ""}>${escape(label)}</option>`)
+    .join("");
+}
+function addDirectSource(list, source = "") {
+  const [target, label, group] = directFields.find(([field]) => field === list.dataset.directSources);
+  const row = document.createElement("div");
+  row.className = "direct-source-row";
+  row.innerHTML = `<select><option value="">Choose a Plaid source</option>${directOptions(target, group, source)}</select>
+    <div class="button-row">
+      <button type="button" class="secondary small" data-direct-up aria-label="Move ${escape(label)} source up">↑</button>
+      <button type="button" class="secondary small" data-direct-down aria-label="Move ${escape(label)} source down">↓</button>
+      <button type="button" class="secondary small" data-direct-remove aria-label="Remove ${escape(label)} source">Remove</button>
+    </div>`;
+  list.append(row);
+  updateDirectSourceRows(list);
+  return row.querySelector("select");
+}
+function updateDirectSourceRows(list) {
+  const [, label] = directFields.find(([field]) => field === list.dataset.directSources);
+  Array.from(list.children).forEach((row, index) => {
+    row.querySelector("select").setAttribute("aria-label", `${label} source ${index + 1}`);
+    row.querySelector("[data-direct-up]").disabled = index === 0;
+    row.querySelector("[data-direct-down]").disabled = index === list.children.length - 1;
+  });
+}
+function directProfileCard(name, profile = {}, saved = false) {
+  const card = document.createElement("details");
+  card.className = "direct-profile-card";
+  card.open = !saved;
+  const fields = profile.fields || {};
+  card.innerHTML = `<summary>${escape(name || "New direct mode profile")}</summary>
+    <label>Direct mode profile name<input data-direct-name value="${escape(name)}" maxlength="80"${saved ? " readonly" : ""}></label>
+    <div class="grid">${directFields.map(([target, label, group, fallback]) => {
+      if (Object.hasOwn(directRequiredSources, target) || target === "notes") {
+        return `<fieldset class="direct-source-group"><legend>${escape(label)}</legend>
+          <div data-direct-sources="${escape(target)}"></div>
+          <button type="button" class="secondary small" data-add-direct-source>Add ${escape(label.toLowerCase())} source</button></fieldset>`;
+      }
+      const omit = target === "counterparty" ? `<option value="omit"${fields[target] === "omit" ? " selected" : ""}>Omit counterparty</option>` : "";
+      const defaultLabel = fallback ? `Default · ${directSources[group][fallback]}` : "Omit field";
+      return `<label>${escape(label)}<select aria-label="${escape(label)}" data-direct-field="${escape(target)}"><option value="">${escape(defaultLabel)}</option>${omit}${directOptions(target, group, fields[target])}</select></label>`;
+    }).join("")}</div>
+    <label>Firefly tag templates (one per line)<textarea data-direct-tags rows="3" spellcheck="false"
+      placeholder="%ACCOUNT_ALIAS%-%TRANSACTION_DATE%&#10;batch-%BATCH_ID%">${escape((profile.tag_templates || []).join("\n"))}</textarea></label>
+    <p class="help profile-tag-fields">Placeholders ${directTagFields.map(field => `<code>%${escape(field)}%</code>`).join(" ")}. DATE and TIME use the batch timestamp in UTC.</p>
+    <button type="button" class="danger small" data-remove-direct>Remove direct mode profile</button>`;
+  for (const list of card.querySelectorAll("[data-direct-sources]")) {
+    const target = list.dataset.directSources;
+    const value = fields[target], defaults = directRequiredSources[target] || [];
+    const selected = Array.isArray(value) ? value : [...new Set([
+      ...(value && !(target === "description" && value === "description") ? [value] : []), ...defaults
+    ])];
+    for (const source of selected) addDirectSource(list, source);
+  }
+  if (saved && profile.version !== 2) {
+    card.legacyDirectProfile = profile;
+    card.initialDirectDraft = JSON.stringify(readDirectProfile(card));
+  }
+  return card;
+}
+function readDirectProfile(card) {
+  const fields = Object.fromEntries(Array.from(card.querySelectorAll("[data-direct-field]"))
+    .filter(input => input.value).map(input => [input.dataset.directField, input.value]));
+  for (const list of card.querySelectorAll("[data-direct-sources]")) {
+    const target = list.dataset.directSources;
+    const sources = Array.from(list.querySelectorAll("select"), input => input.value).filter(Boolean);
+    if (sources.length || Object.hasOwn(directRequiredSources, target)) fields[target] = sources;
+  }
+  const tag_templates = card.querySelector("[data-direct-tags]").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return {version:2, fields, tag_templates};
+}
+function readDirectProfiles() {
+  const profiles = Object.create(null);
+  for (const card of $("direct-profile-list").children) {
+    const input = card.querySelector("[data-direct-name]");
+    const name = input.value.trim();
+    if (!/^[A-Za-z0-9_-]{1,80}$/.test(name) || Object.hasOwn(profiles, name)) {
+      $("direct-profile-editor").open = true;
+      card.open = true;
+      input.focus();
+      throw Error("Enter a unique direct mode profile name using letters, digits, underscores or hyphens.");
+    }
+    const draft = readDirectProfile(card);
+    for (const [target, label] of directFields) {
+      if (Object.hasOwn(directRequiredSources, target) && !draft.fields[target].length) {
+        $("direct-profile-editor").open = true;
+        card.open = true;
+        const list = card.querySelector(`[data-direct-sources="${target}"]`);
+        (list.querySelector("select") || list.nextElementSibling).focus();
+        throw Error(`Select at least one Plaid source for ${label}.`);
+      }
+    }
+    profiles[name] = card.legacyDirectProfile && JSON.stringify(draft) === card.initialDirectDraft
+      ? card.legacyDirectProfile : draft;
+  }
+  return profiles;
+}
+
 function sortedJson(value) {
   if (Array.isArray(value)) return value.map(sortedJson);
   if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(key => [key, sortedJson(value[key])]));
@@ -551,6 +668,8 @@ function editProfile(id) {
   const importers = config.importer_profiles || {};
   $("profile-importers").value = JSON.stringify(importers, null, 2);
   advancedImporterEdited = false; renderImporterProfiles(importers);
+  $("direct-profile-list").replaceChildren(...Object.entries(config.direct_profiles || {})
+    .map(([name, direct]) => directProfileCard(name, direct, true)));
 }
 async function refresh(resetEditor = false, {activityOnly = false, background = false} = {}) {
   const session = csrf;
@@ -594,6 +713,8 @@ function renderBanks() {
     const section = document.createElement("article"); section.className = "bank"; section.dataset.bank = bank.key;
     const profile = state.profiles.find(p => p.id === selected);
     const importerNames = Object.keys(profile.config.importer_profiles || {});
+    const directNames = Object.keys(profile.config.direct_profiles || {});
+    const directMode = profile.config.mode === "direct";
     const ignored = bank.config.ignore_accounts || [], mappings = bank.config.accounts || {};
     const override = bank.config.cursor_hash_override || "";
     section.innerHTML = `<h3>${escape(bank.institution_name)} · ${escape(bank.key)}</h3><p class="help">${escape(bank.environment)} · Item ${escape(bank.item_id)} · <span class="status-label">${isErrorCode(bank.status) || bank.status === "needs_reauthorization" ? errorCodeMarkup(bank.status) : escape(bank.status)}</span></p>
@@ -610,7 +731,7 @@ function renderBanks() {
         <label>Recovery start date<input data-replay-start type="date" value="${escape(profile.config.import_start_date || "")}"></label>
         <button type="button" class="secondary" data-replay aria-description="${profile.config.mode === "direct" ? "Restore missing Firefly transactions from this date, then catch up the bank’s regular sync cursor." : "Regenerate CSV exports from available history while keeping the bank’s regular sync cursor."}">Replay from date</button>
       </details>
-      <div class="scroll"><table><thead><tr><th>Account</th><th>Account alias</th><th>Cached balance</th><th>Firefly asset account</th><th>Currency</th><th>Importer profile</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
+      <div class="scroll"><table><thead><tr><th>Account</th><th>Account alias</th><th>Cached balance</th><th>Firefly asset account</th><th>Currency</th><th>${directMode ? "Direct mode profile" : "Importer profile"}</th><th>Ignore</th></tr></thead><tbody>${bank.metadata.map(a => {
         const mapping = mappings[a.account_id] || {}, balance = a.balances || {};
         return `<tr data-account="${escape(a.account_id)}"><td>${escape(a.name || "Account")} · ${escape(a.mask || "")}<br><code>${escape(a.account_id)}</code><br>${escape(a.type || "")} / ${escape(a.subtype || "")}</td>
           <td><input data-account-alias maxlength="80" value="${escape(bank.config.account_aliases?.[a.account_id] || "")}" aria-label="Account alias"></td>
@@ -619,8 +740,10 @@ function renderBanks() {
             <input data-firefly type="number" min="1" value="${escape(mapping.firefly_account_id)}" aria-label="Firefly account ID" aria-description="Routes direct imports and CSV imports to this Firefly asset account.">
             <input data-firefly-name maxlength="255" value="${escape(mapping.firefly_account_name || "")}" placeholder="Account name (optional)" aria-label="Firefly account name"></td>
           <td><input data-currency maxlength="3" value="${escape(mapping.currency || balance.iso_currency_code || "")}" aria-label="Currency"></td>
-          <td><select data-importer aria-label="Importer profile"><option value="">None</option>${importerNames.map(name => `<option ${name === mapping.importer_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select>
-            <label>CSV import tag<input data-csv-custom-tag maxlength="255" autocomplete="off" value="${escape(mapping.csv_custom_tag || defaultCsvTag)}" aria-description="Edit the import tag template or clear it to restore the default. Use %%date%% to pass %date% to Data Importer."></label></td>
+          <td><div${directMode ? " hidden" : ""}><select data-importer aria-label="Importer profile"><option value="">None</option>${importerNames.map(name => `<option ${name === mapping.importer_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select>
+            <label>CSV import tag<input data-csv-custom-tag maxlength="255" autocomplete="off" value="${escape(mapping.csv_custom_tag || defaultCsvTag)}" aria-description="Edit the import tag template or clear it to restore the default. Use %%date%% to pass %date% to Data Importer."></label></div>
+            <label${directMode || mapping.direct_profile ? "" : " hidden"}>${directMode ? "" : "Direct mode profile"}
+              <select data-direct-profile aria-label="Direct mode profile"><option value="">Built-in mapping</option>${directNames.map(name => `<option ${name === mapping.direct_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select></label></td>
           <td><input type="checkbox" data-ignore ${ignored.includes(a.account_id) ? "checked" : ""} aria-label="Ignore this account"></td></tr>`;
       }).join("")}</tbody></table></div><div class="toolbar" data-actions></div>`;
     const toolbar = section.querySelector("[data-actions]");
@@ -657,6 +780,7 @@ function renderBanks() {
         const name = row.querySelector("[data-firefly-name]").value.trim();
         if (name) mapping.firefly_account_name = name;
         const importer = row.querySelector("[data-importer]").value; if (importer) mapping.importer_profile = importer;
+        mapping.direct_profile = row.querySelector("[data-direct-profile]").value;
         const csvTag = row.querySelector("[data-csv-custom-tag]").value.trim();
         if (csvTag && csvTag !== defaultCsvTag) mapping.csv_custom_tag = csvTag;
         accounts[id] = mapping;
@@ -717,7 +841,7 @@ function renderFireflyPickers(accounts) {
 }
 function bankDrafts() {
   const drafts = [];
-  const attributes = ["data-firefly", "data-firefly-name", "data-csv-custom-tag", "data-currency", "data-ignore", "data-importer", "data-enabled", "data-destination",
+  const attributes = ["data-firefly", "data-firefly-name", "data-csv-custom-tag", "data-currency", "data-ignore", "data-importer", "data-direct-profile", "data-enabled", "data-destination",
     "data-account-alias", "data-override-hash", "data-cursor-override", "data-filename-template", "data-tag-templates", "data-replay-start"];
   for (const bank of $("banks").querySelectorAll("[data-bank]")) {
     for (const attribute of attributes) {
@@ -743,14 +867,170 @@ function restoreBankDrafts(drafts, renames) {
     if (field.attribute === "data-override-hash") input.onchange();
   }
 }
+let jobDetail = null;
+const jobDialog = $("job-dialog");
+const jobLog = $("job-log");
+const jobAttempt = $("job-attempt");
+const cancelJob = $("cancel-job");
+const jobIsActive = job => job.state === "running" || job.state === "queued";
+
+function clearJobDetail() {
+  clearTimeout(jobDetail?.timer);
+  jobDetail = null;
+  $("job-context").textContent = "";
+  $("job-state").textContent = "";
+  $("job-refresh-error").textContent = "";
+  $("job-events").replaceChildren();
+  $("job-attempt-control").hidden = true;
+  cancelJob.hidden = true;
+  jobLog.hidden = true;
+}
+
+$("jobs").addEventListener("click", event => {
+  const button = event.target.closest("[data-job-id]");
+  if (!button) return;
+  const job = state.jobs.find(row => String(row.id) === button.dataset.jobId);
+  clearJobDetail();
+  jobDetail = {id:job.id, active:jobIsActive(job)};
+  $("job-title").textContent = `Job ${job.id}`;
+  $("job-context").textContent = `${job.bank_key} · ${job.trigger}`;
+  $("job-state").textContent = "Loading progress…";
+  jobDialog.showModal();
+  refreshJobDetail(jobDetail);
+});
+jobDialog.addEventListener("close", () => {
+  if (jobDialog.open || !jobDetail) return;
+  const id = jobDetail.id;
+  clearJobDetail();
+  $("jobs").querySelector(`[data-job-id="${id}"]`)?.focus({preventScroll:true});
+});
+
+jobAttempt.addEventListener("change", () => {
+  clearTimeout(jobDetail.timer);
+  jobDetail = {...jobDetail, selectedRun:jobAttempt.value};
+  jobLog.hidden = true;
+  refreshJobDetail(jobDetail);
+});
+
+cancelJob.addEventListener("click", async () => {
+  if (!confirm("Cancel this job? Any work already completed will be kept.")) return;
+  const id = jobDetail.id;
+  cancelJob.disabled = true;
+  jobDetail.cancelling = true;
+  try {
+    await api(`/api/jobs/${id}/cancel`, {});
+    if (jobDetail?.id !== id) return;
+    clearTimeout(jobDetail.timer);
+    jobDetail = {...jobDetail, cancelling:false};
+    refreshJobDetail(jobDetail);
+  } catch (error) {
+    if (jobDetail?.id !== id) return;
+    jobDetail.cancelling = false;
+    cancelJob.disabled = false;
+    $("job-refresh-error").textContent = error.message;
+  }
+});
+
+function renderJobDetail(selection, {job, run, attempts, events}) {
+  const options = '<option value="">Latest attempt</option>' + attempts.map(attempt => {
+    const label = attempt.attempt ? `Attempt ${attempt.attempt}` : `Run ${attempt.id}`;
+    const outcome = attempt.finished ? runOutcomeLabels[attempt.status] || attempt.status
+      : job.state === "running" && job.attempts === attempt.attempt ? "Running" : "Interrupted";
+    return `<option value="${escape(attempt.id)}">${escape(label)} · ${escape(outcome)}</option>`;
+  }).join("");
+  if (selection.options !== options) {
+    selection.options = options;
+    jobAttempt.innerHTML = options;
+    jobAttempt.value = selection.selectedRun || "";
+  }
+  const startingAttempt = attempts.length && job.state === "running" && attempts[0].attempt !== job.attempts;
+  $("job-attempt-control").hidden = attempts.length < 2 && !startingAttempt;
+  const restoreFocus = document.activeElement === cancelJob;
+  cancelJob.hidden = !jobIsActive(job) || Boolean(job.cancel_requested);
+  cancelJob.disabled = Boolean(selection.cancelling);
+  if (cancelJob.hidden && restoreFocus) jobDialog.querySelector("[autofocus]").focus();
+  const labels = {queued:"Queued", running:"Running", done:"Done", failed:"Failed", cancelled:"Cancelled"};
+  const cancelling = jobIsActive(job) && job.cancel_requested;
+  const status = [cancelling ? "Cancellation requested" : labels[job.state] || job.state];
+  if (job.attempts) status.push(`Attempt ${job.attempts}`);
+  if (cancelling) {
+    status.push("Waiting for the worker to stop.");
+  } else if (job.state === "running" && (!selection.selectedRun || run?.attempt === job.attempts)) {
+    status.push(events.at(-1)?.message || (run ? "Worker started." : "Waiting for the worker to start the run."));
+  } else if (job.state === "queued" && job.last_error) {
+    status.push(`Retry available ${date(job.available)}`);
+  }
+  const message = status.join(" · ");
+  if ($("job-state").textContent !== message) $("job-state").textContent = message;
+  const entries = [];
+  if (run) {
+    const label = run.attempt ? `Attempt ${run.attempt} started (run ${run.id}).` : `Run ${run.id} started.`;
+    entries.push({at:run.started, message:label}, ...events);
+  }
+  if (run?.finished) {
+    const outcome = runOutcomeLabels[run.status] || run.status.replaceAll("_", " ");
+    const result = [outcome, `Data sync: ${runOutcome(run.sync_status)}`, `Delivery: ${runOutcome(run.delivery_status)}`];
+    if (run.error_code) result.push(run.error_code);
+    if (run.request_id) result.push(`Request ID: ${run.request_id}`);
+    entries.push({at:run.finished, message:result.join(" · ")});
+  }
+  const selectedWasCancelled = run?.attempt === job.attempts && (!run.finished || run.finished >= job.cancel_requested);
+  if (job.cancel_requested && (!selection.selectedRun || selectedWasCancelled)) {
+    entries.push({at:job.cancel_requested, message:"Cancellation requested by an administrator."});
+    entries.sort((first, second) => first.at - second.at);
+  }
+  if (!entries.length) {
+    jobLog.hidden = true;
+    return;
+  }
+  const markup = entries.map(entry => `<li><time>${escape(date(entry.at))}</time>${escape(entry.message)}</li>`).join("");
+  if (jobLog.hidden || selection.markup !== markup) {
+    const follow = jobLog.hidden || selection.runId !== run?.id ||
+      jobLog.scrollHeight - jobLog.scrollTop - jobLog.clientHeight <= 2;
+    selection.markup = markup;
+    selection.runId = run?.id;
+    $("job-events").innerHTML = markup;
+    jobLog.hidden = false;
+    if (follow) jobLog.scrollTop = jobLog.scrollHeight;
+  }
+}
+
+async function refreshJobDetail(selection) {
+  if (jobDetail !== selection || !jobDialog.open) return;
+  try {
+    const suffix = selection.selectedRun ? `?run=${encodeURIComponent(selection.selectedRun)}` : "";
+    const detail = await api(`/api/jobs/${selection.id}${suffix}`);
+    if (jobDetail !== selection || !jobDialog.open) return;
+    $("job-refresh-error").textContent = "";
+    renderJobDetail(selection, detail);
+    if (!jobIsActive(detail.job)) {
+      if (selection.active) refresh(false, {activityOnly:true, background:true}).catch(() => {});
+      return;
+    }
+    selection.active = true;
+  } catch (error) {
+    if (jobDetail !== selection || !jobDialog.open) return;
+    if (error.status === 404) {
+      $("job-state").textContent = "Job details are unavailable.";
+      return;
+    }
+    $("job-refresh-error").textContent = "Could not refresh job progress. Retrying…";
+  }
+  selection.timer = setTimeout(() => refreshJobDetail(selection), 2000);
+}
+
 function renderHistory() {
   if ($("view-history").contains(helpTrigger)) hideHelp();
   table("runs", ["Run", "Bank", "Trigger", "Started", "Finished", "Status", "Data sync", "Delivery", "Error / request ID"],
     state.runs.map(r => [r.id,r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,runOutcome(r.sync_status),runOutcome(r.delivery_status),errorCell(r.error_code, r.request_id)]));
   table("account-runs", ["Run", "Time triggered", "Account", "Result", "Added / modified / removed", "Delivered / review", "Output / error"],
-    state.account_runs.map(r => [r.run_id,date(r.triggered_at),r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, r.output_path)]));
+    state.account_runs.map(r => [r.run_id,date(r.triggered_at),r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, r.review_external_id || r.output_path)]));
   table("sessions", ["Bank / profile", "Action", "Started", "Result", "Session ID", "Error"], state.link_sessions.map(r => [r.bank_key + " / " + r.profile,r.mode,date(r.created),r.state,r.link_session_id,errorCell(r.error_code)]));
-  table("jobs", ["Job", "Bank", "Trigger", "Status", "Attempts", "Available", "Error"], state.jobs.map(r => [r.id,r.bank_key,r.trigger,r.state,r.attempts,date(r.available),errorCell(r.last_error)]));
+  const focusedJob = document.activeElement.dataset.jobId;
+  table("jobs", ["Job", "Bank", "Trigger", "Status", "Attempts", "Available", "Error"],
+    state.jobs.map(r => [{jobId:r.id},r.bank_key,r.trigger,
+      jobIsActive(r) && r.cancel_requested ? "cancelling" : r.state,r.attempts,date(r.available),errorCell(r.last_error)]));
+  if (focusedJob) $("jobs").querySelector(`[data-job-id="${focusedJob}"]`)?.focus({preventScroll:true});
   table("receipts", ["Received", "Item", "Event", "Outcome"], state.receipts.map(r => [date(r.received),r.item_id,
     r.webhook_type === "ITEM" && r.webhook_code === "ERROR" ? errorCell("ERROR", "", "ITEM / ") : `${r.webhook_type} / ${r.webhook_code}`,r.outcome]));
   table("audit", ["Time", "Action", "Target"], state.audit.map(r => [date(r.at),r.action,r.target]));
@@ -830,7 +1110,7 @@ function addImporterCard(base, profile) {
     const suffix = `-${number}`;
     name = base.slice(0, 80 - suffix.length) + suffix;
   }
-  const card = document.createElement("article");
+  const card = document.createElement("details");
   importerCard(card, name, profile);
   list.append(card);
   syncImporterJson();
@@ -838,6 +1118,41 @@ function addImporterCard(base, profile) {
   return card;
 }
 $("add-importer-profile").onclick = () => addImporterCard("importer-profile");
+$("add-direct-profile").onclick = () => {
+  const card = directProfileCard("");
+  $("direct-profile-list").append(card);
+  card.querySelector("[data-direct-name]").focus();
+};
+$("direct-profile-list").addEventListener("input", event => {
+  if (event.target.matches("[data-direct-name]")) {
+    event.target.closest("details").querySelector("summary").textContent = event.target.value.trim() || "New direct mode profile";
+  }
+});
+$("direct-profile-list").addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.matches("[data-remove-direct]")) {
+    button.closest("details").remove();
+  } else if (button.matches("[data-add-direct-source]")) {
+    addDirectSource(button.previousElementSibling).focus();
+  } else {
+    const row = button.closest(".direct-source-row");
+    if (!row) return;
+    const list = row.parentElement;
+    if (button.matches("[data-direct-remove]")) {
+      row.remove();
+      list.nextElementSibling.focus();
+    } else {
+      if (button.matches("[data-direct-up]")) row.previousElementSibling.before(row);
+      if (button.matches("[data-direct-down]")) row.nextElementSibling.after(row);
+      row.querySelector("select").focus();
+    }
+    updateDirectSourceRows(list);
+  }
+});
+$("profile-form").addEventListener("invalid", event => {
+  for (let details = event.target.closest("details"); details; details = details.parentElement.closest("details")) details.open = true;
+}, true);
 $("profile-importers").addEventListener("input", () => { advancedImporterEdited = true; });
 $("check-importer-profiles").onclick = event => action(event.currentTarget, () => checkAdvancedProfiles(false));
 $("load-importer-profiles").onclick = event => action(event.currentTarget, () => checkAdvancedProfiles(true));
@@ -846,6 +1161,7 @@ $("importer-profile-list").addEventListener("input", event => {
   const input = event.target, result = input.closest(".importer-card").querySelector("[data-config-result]");
   result.textContent = "";
   result.classList.remove("error");
+  if (input.matches("[data-importer-name]")) input.closest(".importer-card").querySelector("summary").textContent = input.value.trim() || "Importer profile";
   if (input.matches("[data-column-header]")) input.closest("tr").dataset.autoHeader = "false";
   if (input.matches("[data-column-field]")) {
     const row = input.closest("tr"), header = row.querySelector("[data-column-header]");
@@ -905,6 +1221,7 @@ $("profile-form").onsubmit = e => {e.preventDefault();action(e.submitter,async (
   const id = $("profile-id").value.trim();
   if (advancedImporterEdited) throw Error("Load the edited advanced JSON before saving, or discard the advanced edits.");
   const importerProfiles = readImporterCards();
+  const directProfiles = readDirectProfiles();
   const renames = Object.fromEntries(Array.from($("importer-profile-list").querySelectorAll(".importer-card"), card =>
     [card.dataset.originalName, card.querySelector("[data-importer-name]").value.trim()]).filter(([old, name]) => old && old !== name));
   const drafts = id === selected ? bankDrafts() : [];
@@ -916,7 +1233,7 @@ $("profile-form").onsubmit = e => {e.preventDefault();action(e.submitter,async (
     });
     if (!confirm(`Apply these importer profile renames?\n${changes.join("\n")}`)) return;
   }
-  await api("/api/profiles",{id,name:$("profile-name").value.trim(),importer_renames:renames,config:{mode:$("profile-mode").value,dry_run:$("profile-dry").value === "true",firefly_url:$("profile-url").value.trim(),firefly_token:$("profile-token").value.trim(),import_start_date:$("profile-start").value,importer_profiles:importerProfiles}});
+  await api("/api/profiles",{id,name:$("profile-name").value.trim(),importer_renames:renames,config:{mode:$("profile-mode").value,dry_run:$("profile-dry").value === "true",firefly_url:$("profile-url").value.trim(),firefly_token:$("profile-token").value.trim(),import_start_date:$("profile-start").value,importer_profiles:importerProfiles,direct_profiles:directProfiles}});
   fireflyAccounts = null;
   selected = id;await refresh(true);restoreBankDrafts(drafts, renames);
   status("Profile saved. Live mode enables actual imports; dry run preserves cursors.");
@@ -954,13 +1271,16 @@ $("import-form").onsubmit = e => {e.preventDefault();action(e.submitter,async ()
   $("import-review-details").textContent = [
     `${preview.new_profile ? "New" : "Existing"} profile ${preview.profile} (${preview.environment})`,
     `${preview.mode === "direct" ? "Direct import" : "Data Importer"} · ${preview.dry_run ? "Dry run" : "Live"}`,
-    `Importer profiles: ${preview.importer_profiles.join(", ") || "None"}`, ...preview.conflicts, ...preview.warnings
+    `Importer profiles: ${preview.importer_profiles.join(", ") || "None"}`,
+    ...((preview.direct_profiles || []).length ? [`Direct mode profiles: ${preview.direct_profiles.join(", ")}`] : []),
+    ...preview.conflicts, ...preview.warnings
   ].join("\n");
   table("import-review-banks", ["Bank", "Action", "Mapped accounts", "Ignored accounts", "CSV destination"],
     preview.banks.map(bank => [bank.key, bank.action, bank.mappings, bank.ignored, bank.destination]));
   const mappings = preview.banks.flatMap(bank => bank.account_mappings.map(mapping =>
-    [bank.key, mapping.account, mapping.firefly_account_id, mapping.currency, mapping.importer_profile || "None"]));
-  if (mappings.length) table("import-review-mappings", ["Bank", "Plaid account", "Firefly account ID", "Currency", "Importer profile"], mappings);
+    [bank.key, mapping.account, mapping.firefly_account_id, mapping.currency,
+      mapping.importer_profile || "None", mapping.direct_profile || "Built-in mapping"]));
+  if (mappings.length) table("import-review-mappings", ["Bank", "Plaid account", "Firefly account ID", "Currency", "Importer profile", "Direct mode profile"], mappings);
   if (!preview.conflicts.length) { reviewedImport = request; $("confirm-import").disabled = false; }
 });};
 $("confirm-import").onclick = event => action(event.currentTarget, async () => {
@@ -1079,6 +1399,10 @@ window.addEventListener("hashchange", () => {
 (async () => {
   try {
     const boot = await api("/api/bootstrap");csrf = boot.csrf;
+    directFields = boot.direct_fields;
+    directSources = boot.direct_sources;
+    directTagFields = boot.direct_tag_fields;
+    directRequiredSources = boot.direct_required_sources;
     $("sso-login").hidden = !boot.sso_login;
     $("login-form").hidden = boot.local_login === false;
     $("environment").textContent = boot.environment.toUpperCase() + " · private admin";

@@ -1,4 +1,5 @@
 """Optional Edge smoke test for the standalone .env configurator."""
+import json
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -44,7 +45,9 @@ with sync_playwright() as playwright:
     page.locator("#generate").click()
     assert value(page.locator("#env-output").input_value(), "AUTHENTIK_ISSUER") == "https://auth.example.test/application/o/app/"
     legacy = ('PLAID_ITEMS_JSON={"items":[{"key":"bank-one","access_token":"synthetic-access-token",'
-              '"accounts":{"checking":{"firefly_account_id":12,"currency":"CAD"}}}]}')
+              '"account_aliases":{"checking":"Daily"},'
+              '"accounts":{"checking":{"firefly_account_id":12,"currency":"CAD","direct_profile":"everyday"}}}]}')
+    legacy += '\nDIRECT_PROFILES_JSON={"everyday":{"fields":{"description":"name"},"tag_templates":["%ACCOUNT_ALIAS%"]}}'
     page.locator("#existing-env").fill(output + "\n" + legacy + "\n")
     page.locator("#load-existing").click()
     assert page.locator("#include-legacy").is_checked()
@@ -52,6 +55,10 @@ with sync_playwright() as playwright:
     legacy_output = page.locator("#env-output").input_value()
     assert "synthetic-access-token" in value(legacy_output, "PLAID_ITEMS_JSON")
     assert value(legacy_output, "IMPORTER_PROFILES_JSON") == "{}"
+    assert json.loads(value(legacy_output, "DIRECT_PROFILES_JSON"))["everyday"]["tag_templates"] == ["%ACCOUNT_ALIAS%"]
+    item = json.loads(value(legacy_output, "PLAID_ITEMS_JSON"))["items"][0]
+    assert item["accounts"]["checking"]["direct_profile"] == "everyday"
+    assert item["account_aliases"]["checking"] == "Daily"
     page.locator("#k8s-namespace").fill("finance")
     page.locator("#generate-k8s").click()
     config = page.locator("#k8s-configmap").input_value()

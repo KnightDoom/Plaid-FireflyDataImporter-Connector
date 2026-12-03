@@ -313,20 +313,23 @@
         </div>
         <button type="button" id="add-bank">Add bank</button>
       </div>
-      <label><input id="include-legacy" type="checkbox" style="width:auto"> Include legacy bank/account and importer JSON in generated .env</label>
+      <label><input id="include-legacy" type="checkbox" style="width:auto"> Include legacy bank, account and profile JSON in generated .env</label>
       <div id="bank-list"></div>
+      <details>
+        <summary>Direct mode profile JSON</summary>
+        <label>Direct mode profiles<textarea data-existing-json="DIRECT_PROFILES_JSON" spellcheck="false"
+          placeholder='{"everyday":{"version":2,"fields":{"description":["name"],"date":["date"]},"tag_templates":["%ACCOUNT_ALIAS%-%TRANSACTION_DATE%"]}}'></textarea></label>
+      </details>
     </section>
 
-    <section class="section">
+    <details class="section" open>
+      <summary class="section-title"><h2>2. CSV importer profiles</h2></summary>
       <div class="section-title">
-        <div>
-          <h2>2. Importer profiles</h2>
-          <p class="help">Paste the exported Firefly Data Importer JSON, then define the CSV columns. Every profile needs one <code>external_id</code> column.</p>
-        </div>
+        <p class="help">Paste the exported Firefly Data Importer JSON, then define the CSV columns. Every profile needs one <code>external_id</code> column.</p>
         <button type="button" id="add-profile">Add profile</button>
       </div>
       <div id="profile-list"></div>
-    </section>
+    </details>
 
     <section class="section">
       <div class="toolbar">
@@ -456,7 +459,10 @@
       for (const [id, mapping] of Object.entries(mappings)) if (!ignored.includes(id) && !Object.prototype.hasOwnProperty.call(accounts, id)) accounts[id] = mapping;
       return {...item, accounts, ignore_accounts:ignored};
     });
-    return {environment:document.environment, items};
+    const direct_profiles = document.direct_profiles;
+    if (direct_profiles !== undefined && (!direct_profiles || typeof direct_profiles !== "object" || Array.isArray(direct_profiles)))
+      throw new Error("Direct mode profiles must be a JSON object.");
+    return {environment:document.environment, items, direct_profiles};
   }
   async function read(source, password) {
     if (source.length > 8000000) throw new Error("Export is too large.");
@@ -520,7 +526,7 @@
         "PLAID_PROXY_PORT", "FIREFLY_URL", "FIREFLY_TOKEN", "MODE", "DRY_RUN",
         "LOG_LEVEL", "RECORD_ACCOUNT_BALANCES", "IMPORT_START_DATE"
       ];
-      const JSON_ENV_NAMES = ["PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON"];
+      const JSON_ENV_NAMES = ["PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON", "DIRECT_PROFILES_JSON"];
       const logs = [];
       let fireflyAccounts = [];
       const plaidAccountsByBank = new WeakMap();
@@ -565,7 +571,7 @@
         const select = row.querySelector("[data-firefly-id]");
         const account = fireflyAccounts.find((candidate) => candidate.id === select.value);
         const name = row.querySelector("[data-firefly-account-name]");
-        name.textContent = account ? account.name : "";
+        name.textContent = account?.name || (select.value === row.dataset.savedFireflyId ? row.dataset.savedFireflyName : "") || "";
         if (account?.currency) row.querySelector("[data-currency]").value = account.currency;
       }
 
@@ -848,7 +854,9 @@
               firefly_account_id: row.querySelector("[data-firefly-id]").value,
               firefly_account_name: row.querySelector("[data-firefly-account-name]").textContent,
               currency: row.querySelector("[data-currency]").value,
-              importer_profile: row.querySelector("[data-profile-select]").value
+              importer_profile: row.querySelector("[data-profile-select]").value,
+              direct_profile: row.querySelector("[data-direct-profile]").value,
+              account_alias: row.querySelector("[data-account-alias]").value
             }))
           })),
           profiles: Array.from(document.querySelectorAll(".profile-card")).map((card) => ({
@@ -927,7 +935,7 @@
           </div>
           <div class="account-list">
             <table class="accounts-table">
-              <thead><tr><th>Plaid account</th><th>Firefly account</th><th>Currency</th><th>Importer profile</th><th></th></tr></thead>
+              <thead><tr><th>Plaid account</th><th>Firefly account</th><th>Currency</th><th>Delivery profiles</th><th></th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -939,11 +947,15 @@
 
       function addAccount(bankCard, values = {}) {
         const row = document.createElement("tr");
+        row.dataset.savedFireflyId = values.fireflyId ? String(values.fireflyId) : "";
+        row.dataset.savedFireflyName = values.fireflyName || "";
         row.innerHTML = `
-          <td><select data-account-id aria-label="Plaid account"></select><div class="account-name" data-plaid-account-name></div></td>
+          <td><select data-account-id aria-label="Plaid account"></select><div class="account-name" data-plaid-account-name></div>
+            <input data-account-alias aria-label="Account alias" maxlength="80" placeholder="Account alias" value="${escapeHtml(values.alias)}"></td>
           <td><select data-firefly-id aria-label="Firefly account"></select><div class="account-name" data-firefly-account-name></div></td>
           <td><input data-currency maxlength="3" placeholder="CAD" value="${escapeHtml(values.currency)}"></td>
-          <td><select data-profile-select aria-label="Importer profile"><option value="">No importer profile</option></select></td>
+          <td><select data-profile-select aria-label="Importer profile"><option value="">No importer profile</option></select>
+            <input data-direct-profile aria-label="Direct mode profile" maxlength="80" placeholder="Direct mode profile" value="${escapeHtml(values.directProfile)}"></td>
           <td><button type="button" class="danger small remove-account">Remove</button></td>`;
         renderPlaidAccountOptions(bankCard, row, values.id ? String(values.id) : "");
         renderFireflyAccountOptions(row, values.fireflyId ? String(values.fireflyId) : "");
@@ -973,11 +985,12 @@
       }
 
       function addProfile(values = {}) {
-        const card = document.createElement("article");
+        const card = document.createElement("details");
         card.className = "card profile-card";
+        card.open = true;
         card.innerHTML = `
+          <summary class="csv-columns-summary">${escapeHtml(values.name || "Importer profile")}</summary>
           <div class="card-title">
-            <h3>Importer profile</h3>
             <div class="button-row">
               <button type="button" class="secondary small duplicate-profile">Duplicate profile</button>
               <button type="button" class="secondary small export-mock-csv">Download mock CSV</button>
@@ -1010,10 +1023,11 @@
             </div>
             <button type="button" class="secondary small add-column" style="margin-top: 12px;">Add CSV column</button>
           </details>
+          <details open><summary class="csv-columns-summary">Data Importer configuration</summary>
           <div class="help-callout" title="Download the mock CSV after defining the headers, import it into Firefly Data Importer, then export the resulting profile JSON for the field below.">
             <strong>Next step:</strong> Download the mock CSV, give it to Firefly Data Importer to render the profile, then paste the exported profile JSON below.
           </div>
-          <label><span>Exported Data Importer JSON</span><textarea data-importer-config class="profile-config" spellcheck="false" placeholder='Paste the exported importer configuration JSON here, for example: {"importer":"bank"}'>${escapeHtml(values.importerConfig)}</textarea></label>`;
+          <label><span>Exported Data Importer JSON</span><textarea data-importer-config class="profile-config" spellcheck="false" placeholder='Paste the exported importer configuration JSON here, for example: {"importer":"bank"}'>${escapeHtml(values.importerConfig)}</textarea></label></details>`;
         profileList.appendChild(card);
         card.dataset.csvExtras = JSON.stringify(values.csvExtras || {});
         card.dataset.profileExtras = JSON.stringify(values.profileExtras || {});
@@ -1093,7 +1107,7 @@
         return card.querySelector(selector).value.trim();
       }
 
-      function collectBanks() {
+      function collectBanks(directProfiles) {
         const items = [];
         const destinations = {};
         const seen = new Set();
@@ -1108,6 +1122,7 @@
           seen.add(key);
           destinations[key] = destination;
           const accounts = {};
+          const aliases = Object.create(null);
           const accountIds = new Set();
           card.querySelectorAll("tbody tr").forEach((row, accountIndex) => {
             const id = text(row, "[data-account-id]");
@@ -1120,12 +1135,22 @@
             if (accountIds.has(id)) throw new Error(`Bank ${key}: account ID ${id} is duplicated.`);
             accountIds.add(id);
             const account = { firefly_account_id: Number(fireflyId), currency };
+            const fireflyName = row.querySelector("[data-firefly-account-name]").textContent;
+            if (fireflyName) account.firefly_account_name = fireflyName;
+            const direct = text(row, "[data-direct-profile]");
+            if (direct && !Object.prototype.hasOwnProperty.call(directProfiles, direct)) {
+              throw new Error(`Bank ${key}: enter a saved direct mode profile name.`);
+            }
+            if (direct) account.direct_profile = direct;
+            const alias = text(row, "[data-account-alias]");
+            if (alias) aliases[id] = alias;
             if (profile) account.importer_profile = profile;
             accounts[id] = account;
           });
           if (!Object.keys(accounts).length) throw new Error(`Bank ${key}: add at least one account.`);
           const ignored = text(card, "[data-ignored]").split(",").map((value) => value.trim()).filter(Boolean);
           const item = { key, access_token: accessToken, accounts };
+          if (Object.keys(aliases).length) item.account_aliases = aliases;
           if (ignored.length) item.ignore_accounts = ignored;
           items.push(item);
         });
@@ -1220,6 +1245,14 @@
         catch (error) { throw new Error(`${name}: pasted value is not valid JSON.`); }
       }
 
+      function readDirectProfiles(envValues = {}) {
+        const profiles = parseExistingJson("DIRECT_PROFILES_JSON", envValues);
+        if (profiles !== null && (!profiles || typeof profiles !== "object" || Array.isArray(profiles))) {
+          throw new Error("DIRECT_PROFILES_JSON must be a profile mapping object.");
+        }
+        return profiles;
+      }
+
       function loadExisting() {
         const loadStatus = document.getElementById("load-status");
         loadStatus.textContent = "";
@@ -1232,11 +1265,15 @@
           const existingItems = parseExistingJson("PLAID_ITEMS_JSON", envValues);
           const existingDestinations = parseExistingJson("IMPORTER_DESTINATIONS_JSON", envValues);
           const existingProfiles = parseExistingJson("IMPORTER_PROFILES_JSON", envValues);
-          if (existingItems !== null || existingDestinations !== null || existingProfiles !== null) {
+          const directProfiles = readDirectProfiles(envValues);
+          if (directProfiles !== null) {
+            document.querySelector('[data-existing-json="DIRECT_PROFILES_JSON"]').value = JSON.stringify(directProfiles, null, 2);
+          }
+          if (existingItems !== null || existingDestinations !== null || existingProfiles !== null || directProfiles !== null) {
             document.getElementById("include-legacy").checked = true;
           }
           const hasRuntimeValues = RUNTIME_ENV_NAMES.some((name) => Object.prototype.hasOwnProperty.call(envValues, name));
-          if (existingItems === null && existingDestinations === null && existingProfiles === null && !hasRuntimeValues) {
+          if (existingItems === null && existingDestinations === null && existingProfiles === null && directProfiles === null && !hasRuntimeValues) {
             throw new Error("Paste an ENV block containing a supported variable or an individual JSON value before loading.");
           }
 
@@ -1248,8 +1285,11 @@
               const accounts = Object.entries(item.accounts || {}).map(([id, account]) => ({
                 id,
                 fireflyId: account.firefly_account_id,
+                fireflyName: account.firefly_account_name,
                 currency: account.currency,
-                profile: account.importer_profile
+                profile: account.importer_profile,
+                directProfile: account.direct_profile,
+                alias: item.account_aliases?.[id]
               }));
               addBank({
                 key: item.key,
@@ -1374,7 +1414,8 @@
           outputLines.push(...["STATE_DB", "EXPORT_ROOT", "TMPDIR", "SERVICE_BIND"].map(envLine),
             "", "# Local browser helpers", ...["PLAID_LINK_PORT", "PLAID_PROXY_PORT"].map(envLine));
           if (document.getElementById("include-legacy").checked) {
-            const banks = collectBanks();
+            const directProfiles = readDirectProfiles() || {};
+            const banks = collectBanks(directProfiles);
             const profiles = runtime.MODE === "importer" ? collectProfiles() : {};
             outputLines.push("", "# Legacy one-shot sync or one-time migration only",
               `PLAID_ITEMS_JSON=${JSON.stringify({ items: banks.items })}`,
@@ -1382,6 +1423,7 @@
                 "RECORD_ACCOUNT_BALANCES"].map(envLine),
               `IMPORTER_DESTINATIONS_JSON=${JSON.stringify(banks.destinations)}`,
               `IMPORTER_PROFILES_JSON=${JSON.stringify(profiles)}`);
+            if (Object.keys(directProfiles).length) outputLines.push(`DIRECT_PROFILES_JSON=${JSON.stringify(directProfiles)}`);
             if (runtime.IMPORT_START_DATE) outputLines.push(envLine("IMPORT_START_DATE"));
           }
           output.value = outputLines.join("\n");
@@ -1537,6 +1579,7 @@
         if (event.target.matches("[data-profile-name]")) {
           const oldName = event.target.dataset.previousName || "";
           const newName = event.target.value.trim();
+          event.target.closest(".profile-card").querySelector("summary").textContent = newName || "Importer profile";
           document.querySelectorAll("[data-profile-select]").forEach((select) => {
             if (select.dataset.pendingProfile === oldName) select.dataset.pendingProfile = newName;
           });
@@ -1568,10 +1611,15 @@
               name: account.name || account.official_name || "Unnamed account",
               currency: (account.balances || {}).iso_currency_code || ""})),
             accounts: Object.entries(item.accounts).map(([id, mapping]) => ({id,
-              fireflyId: mapping.firefly_account_id, currency: mapping.currency, profile: mapping.importer_profile}))
+              fireflyId: mapping.firefly_account_id, fireflyName: mapping.firefly_account_name,
+              currency: mapping.currency, profile: mapping.importer_profile,
+              directProfile: mapping.direct_profile, alias: (item.account_aliases || {})[id]}))
           }));
           bankList.replaceChildren();
           banks.forEach(bank => addBank(bank));
+          if (imported.direct_profiles) {
+            document.querySelector('[data-existing-json="DIRECT_PROFILES_JSON"]').value = JSON.stringify(imported.direct_profiles, null, 2);
+          }
           document.getElementById("include-legacy").checked = true;
           loadRuntimeSettings({PLAID_ENV: imported.environment});
           document.getElementById("link-export-password").value = "";

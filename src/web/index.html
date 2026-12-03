@@ -44,8 +44,17 @@
           <label>Firefly API token<input id="profile-token" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved token"></label>
           <label>Import from date (optional)<input id="profile-start" type="date"></label>
         </div>
-        <section class="importer-editor" aria-labelledby="importer-editor-title">
-          <div class="section-heading"><h3 id="importer-editor-title">Data Importer CSV profiles</h3><button id="add-importer-profile" type="button" class="secondary small" aria-description="Create a CSV layout draft with every supported column selected.">Add importer profile</button></div>
+        <details class="importer-editor" id="direct-profile-editor">
+          <summary>Direct Mode Profiles</summary>
+          <p class="help">Choose which Plaid field Firefly receives for each setting. Save the profile, then assign it to an account under <strong>Accounts &amp; mappings</strong>.</p>
+          <p class="help">Description and transaction date each need a source. Sources are tried from top to bottom. Notes include every populated source in order.</p>
+          <p class="help">The connector derives the amount, direction, currency and transaction ID from Plaid and uses the mapped Firefly asset account.</p>
+          <button id="add-direct-profile" type="button" class="secondary small">Add direct mode profile</button>
+          <div id="direct-profile-list"></div>
+        </details>
+        <details class="importer-editor" id="importer-profile-editor" open>
+          <summary>Data Importer CSV profiles</summary>
+          <button id="add-importer-profile" type="button" class="secondary small" aria-description="Create a CSV layout draft with every supported column selected.">Add importer profile</button>
           <ol class="help">
             <li>Add an importer profile. All supported CSV columns are selected. Remove any columns you do not need, then download the mock CSV and matching mock JSON.</li>
             <li>Open both files in Firefly III Data Importer and review the column roles and default asset account. Export the configuration JSON when ready.</li>
@@ -57,8 +66,8 @@
             <p class="help">Paste the <code>IMPORTER_PROFILES_JSON</code> value from the environment configuration generator. Check it against the current cards or load it to replace them.</p>
             <div class="button-row"><button id="check-importer-profiles" type="button" class="secondary small" aria-description="Validate the advanced JSON and compare it with the current profile cards.">Check profiles JSON</button><button id="load-importer-profiles" type="button" class="secondary small" aria-description="Replace the current draft cards with the validated profile mapping from the advanced editor.">Load profiles JSON</button><button id="discard-importer-edits" type="button" class="secondary small" aria-description="Restore the advanced JSON from the current profile cards.">Discard advanced edits</button></div>
           </details>
-        </section>
-        <div class="toolbar"><button aria-description="Save Firefly settings and importer profiles for the selected connector profile.">Save profile</button><button id="delete-profile" type="button" class="secondary" aria-description="Delete a profile that has no bank connection history.">Delete empty profile</button></div></form>
+        </details>
+        <div class="toolbar"><button aria-description="Save Firefly settings and delivery profiles for the selected connector profile.">Save profile</button><button id="delete-profile" type="button" class="secondary" aria-description="Delete a profile that has no bank connection history.">Delete empty profile</button></div></form>
       </details>
       <section class="panel"><h2>Add or renew a bank</h2><p>Your bank sign-in happens in Plaid Link or the bank website. The account holder must authorize access. Transactions and cached balances are requested; Production connections may incur Plaid charges.</p>
         <form id="link-form"><div class="grid">
@@ -79,7 +88,29 @@
         <div class="toolbar"><button id="export-debug-state" class="secondary" aria-description="Download a redacted summary of the editor, service state and recent browser actions.">Export state JSON</button><button id="copy-debug-state" class="secondary" aria-description="Copy the redacted editor and service summary to the clipboard.">Copy state</button><button id="download-debug-log" class="secondary" aria-description="Save recent browser actions and outcomes to a text file.">Download debug log</button><button id="copy-debug-log" class="secondary" aria-description="Copy recent browser actions and outcomes to the clipboard.">Copy log</button><button id="clear-debug-log" class="secondary" aria-description="Clear the browser’s current log.">Clear debug log</button></div>
         <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
       </details>
-      <details class="panel activity-panel" open><summary>Jobs</summary><button id="recover" class="secondary" aria-description="Queue a catch-up pull for every enabled bank in this service’s Plaid environment.">Queue recovery sync for all enabled banks</button><p class="help">Use after receiver downtime to retrieve current updates once. Normal updates are webhook-driven.</p><div id="jobs" class="scroll"></div></details>
+      <details class="panel activity-panel" open>
+        <summary id="jobs-heading">Jobs</summary>
+        <button id="recover" class="secondary" aria-description="Queue a catch-up pull for every enabled bank in this service’s Plaid environment.">Queue recovery sync for all enabled banks</button>
+        <p class="help">Use after receiver downtime to retrieve current updates once. Normal updates are webhook-driven.</p>
+        <p class="help">Select a job number to see its progress log.</p>
+        <div id="jobs" class="scroll" role="region" aria-labelledby="jobs-heading" tabindex="0"></div>
+      </details>
+      <dialog id="job-dialog" aria-labelledby="job-title">
+        <div class="job-dialog-heading">
+          <h2 id="job-title">Job details</h2>
+          <form method="dialog"><button class="secondary" autofocus>Close</button></form>
+        </div>
+        <p id="job-context" class="help"></p>
+        <p id="job-state" role="status"></p>
+        <p id="job-refresh-error" class="help error" role="status"></p>
+        <label id="job-attempt-control" hidden>Run attempt
+          <select id="job-attempt"></select>
+        </label>
+        <div id="job-log" class="scroll" role="region" aria-label="Job progress log" tabindex="0" hidden>
+          <ol id="job-events"></ol>
+        </div>
+        <button id="cancel-job" type="button" class="danger" hidden>Cancel job</button>
+      </dialog>
       <details class="panel activity-panel"><summary>Pull runs</summary><p>Data sync and delivery are tracked separately. For partial delivery, check the account results below.</p><div id="runs" class="scroll"></div></details>
       <details class="panel activity-panel"><summary>Account delivery results</summary><p>Trigger times use your browser’s timezone. CSV exports await confirmation from Data Importer.</p><div id="account-runs" class="scroll"></div></details>
       <details class="panel activity-panel"><summary>Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></details>

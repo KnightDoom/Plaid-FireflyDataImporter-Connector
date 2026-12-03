@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from direct_profiles import missing_direct_profiles
 from export_format import CONNECTION_EXPORT_FIELDS
 from service_store import identifier
 
@@ -47,8 +48,8 @@ def decrypt_export(document, password):
 
 ENV_PROFILE_FIELDS = {"MODE": "mode", "DRY_RUN": "dry_run", "FIREFLY_URL": "firefly_url",
                       "FIREFLY_TOKEN": "firefly_token", "IMPORT_START_DATE": "import_start_date",
-                      "IMPORTER_PROFILES_JSON": "importer_profiles"}
-ENV_JSON_FIELDS = {"PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON"}
+                      "IMPORTER_PROFILES_JSON": "importer_profiles", "DIRECT_PROFILES_JSON": "direct_profiles"}
+ENV_JSON_FIELDS = {"PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON", "DIRECT_PROFILES_JSON"}
 ENV_FIELDS = ENV_PROFILE_FIELDS.keys() | ENV_JSON_FIELDS | {"PLAID_ENV"}
 
 
@@ -113,10 +114,13 @@ def import_document(db, data, environment, *, preview=False):
     guided = guided or bool(ENV_PROFILE_FIELDS.keys() & document.keys()) or "IMPORTER_DESTINATIONS_JSON" in document
     document = decrypt_export(document, data.get("password", ""))
     config = dict(data.get("config", {}))
+    if "direct_profiles" in document:
+        config["direct_profiles"] = document["direct_profiles"]
     if guided:
         config.update({field: document[key] for key, field in ENV_PROFILE_FIELDS.items() if key in document})
-        if isinstance(config.get("importer_profiles"), str):
-            config["importer_profiles"] = json.loads(config["importer_profiles"])
+        for field in ("direct_profiles", "importer_profiles"):
+            if isinstance(config.get(field), str):
+                config[field] = json.loads(config[field])
         if isinstance(config.get("dry_run"), str):
             if config["dry_run"].lower() not in {"true", "false"}:
                 raise ValueError("DRY_RUN must be true or false.")
@@ -185,19 +189,26 @@ def import_document(db, data, environment, *, preview=False):
         if existing:
             previous = db.decrypt(existing["config"])
             merged_config = previous
+            all_direct = previous.get("direct_profiles", {})
+            incoming_direct = config.get("direct_profiles", {})
+            conflicts.extend(f"Direct mode profile already exists with different settings: {name}."
+                             for name in sorted(incoming_direct.keys() & all_direct.keys())
+                             if incoming_direct[name] != all_direct[name])
             if guided:
                 current_importers = previous.get("importer_profiles", {})
                 imported_profiles = config.get("importer_profiles", {})
                 conflicts.extend(f"Importer profile already exists with different settings: {name}."
                                  for name in imported_profiles.keys() & current_importers.keys()
                                  if imported_profiles[name] != current_importers[name])
-                for key in sorted(config.keys() - {"importer_profiles"}):
+                for key in sorted(config.keys() - {"importer_profiles", "direct_profiles"}):
                     if (config[key] or isinstance(config[key], bool)) and key in previous and previous[key] not in (None, "") and previous[key] != config[key]:
                         conflicts.append(f"The destination profile already has a different {key} setting.")
                 merged_config = {**previous, **{key: value for key, value in config.items() if value != ""},
                                  "importer_profiles": {**current_importers, **imported_profiles}}
-            elif config:
+            elif config.keys() - {"direct_profiles"}:
                 conflicts.append("Import into a new profile or omit config to retain its settings.")
+            if incoming_direct:
+                merged_config = {**merged_config, "direct_profiles": {**all_direct, **incoming_direct}}
         for key, item, _, _ in prepared:
             if conn.execute("SELECT 1 FROM connections WHERE key=?", (key,)).fetchone():
                 conflicts.append(f"Bank key already exists: {key}.")
@@ -213,16 +224,22 @@ def import_document(db, data, environment, *, preview=False):
             else:
                 destination_updates[key] = {**db.decrypt(row["config"]), "destination": destinations[key]}
         banks = [(key, bank) for key, _, _, bank in prepared] + list(destination_updates.items())
+        for key, bank in banks:
+            missing_direct = missing_direct_profiles(merged_config, bank.get("accounts", {}))
+            conflicts.extend(f"Bank {key} uses an unavailable direct mode profile: {name}." for name in sorted(missing_direct))
         used_profiles = {mapping["importer_profile"] for _, bank in banks for mapping in bank.get("accounts", {}).values() if mapping.get("importer_profile")}
         missing = used_profiles - merged_config.get("importer_profiles", {}).keys()
         if preview:
+            direct_names = sorted(config.get("direct_profiles", {}))
             return {"profile": profile_id, "new_profile": not existing, "environment": env,
-                    "importer_profiles": sorted(config.get("importer_profiles", {})), "conflicts": conflicts,
+                    "importer_profiles": sorted(config.get("importer_profiles", {})),
+                    **({"direct_profiles": direct_names} if direct_names else {}), "conflicts": conflicts,
                     "mode": merged_config.get("mode", "importer"), "dry_run": merged_config.get("dry_run", True),
                     "warnings": [f"Configure the importer profile {name} before delivering CSVs." for name in sorted(missing)],
                     "banks": [{"key": key, "mappings": len(bank.get("accounts", {})), "ignored": len(bank.get("ignore_accounts", [])),
                                "account_mappings": [{"account": account, "firefly_account_id": mapping["firefly_account_id"],
-                                                     "currency": mapping["currency"], "importer_profile": mapping.get("importer_profile", "")}
+                                                     "currency": mapping["currency"], "importer_profile": mapping.get("importer_profile", ""),
+                                                     **({"direct_profile": mapping["direct_profile"]} if mapping.get("direct_profile") else {})}
                                                     for account, mapping in bank.get("accounts", {}).items()],
                                "destination": bank.get("destination", "Default export directory"),
                                "action": "Update destination" if key in destination_updates else "Import bank"}
@@ -231,7 +248,7 @@ def import_document(db, data, environment, *, preview=False):
             raise MigrationConflict(conflicts[0])
         if not existing:
             conn.execute("INSERT INTO profiles VALUES (?,?,?)", (profile_id, str(data.get("name", profile_id))[:120], db.encrypt(merged_config)))
-        elif guided and config:
+        elif merged_config != previous:
             conn.execute("UPDATE profiles SET config=? WHERE id=?", (db.encrypt(merged_config), profile_id))
         for key, bank_config in destination_updates.items():
             conn.execute("UPDATE connections SET config=? WHERE key=?", (db.encrypt(bank_config), key))

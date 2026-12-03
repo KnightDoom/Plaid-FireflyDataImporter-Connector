@@ -10,7 +10,9 @@ import os
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -20,7 +22,7 @@ from cryptography.fernet import Fernet
 from flask import Flask, request as flask_request
 from playwright.sync_api import sync_playwright, expect
 from werkzeug.serving import make_server, WSGIRequestHandler
-from service_api import create_admin, create_webhook
+from service_api import create_admin, create_webhook, PlaidFailure
 from service_store import Database
 from service_worker import Worker
 from service_migrate import encrypt_export
@@ -118,6 +120,17 @@ def main():
                 page.get_by_role("button", name="Add importer profile").click()
                 card = page.locator(".importer-card").first
                 card.locator("[data-importer-name]").fill("standard")
+                card.locator(":scope > summary").click()
+                expect(card.locator("[data-importer-name]")).to_be_hidden()
+                card.locator(":scope > summary").click()
+                importer_configuration = card.get_by_text("Data Importer configuration", exact=True)
+                importer_configuration.click()
+                expect(card.locator("[data-importer-config]")).to_be_hidden()
+                importer_configuration.click()
+                csv_editor = page.locator("#importer-profile-editor")
+                csv_editor.locator(":scope > summary").click()
+                expect(card).to_be_hidden()
+                csv_editor.locator(":scope > summary").click()
                 card.locator("[data-encoding]").select_option("utf-8-sig")
                 expect(card.locator("[data-importer-column]")).to_have_count(len(CSV_FIELDS))
                 fields = card.locator("[data-column-field]").evaluate_all("elements => elements.map(element => element.value)")
@@ -267,17 +280,70 @@ def main():
                 page.get_by_role("button", name="Load Firefly accounts").click()
                 page.locator("#status .error-code").get_by_text("HTTP 422").hover()
                 expect(hint).to_contain_text("Check account mappings")
-                database.enqueue("bank-one", "test_activity_refresh")
+                with database.connect() as conn:
+                    conn.executemany("INSERT INTO jobs(bank_key,trigger,state,available) VALUES ('bank-one',?,'done',1)",
+                                     [(f"past-job-{index}",) for index in range(25)])
+                job_id = database.enqueue("bank-one", "test_activity_refresh")
                 page.get_by_role("button", name="Activity & results", exact=True).click()
-                jobs_row = page.locator("#jobs").get_by_role("row").filter(has_text="test_activity_refresh")
+                jobs = page.locator("#jobs")
+                jobs_row = jobs.get_by_role("row").filter(has_text="test_activity_refresh")
                 expect(jobs_row).to_contain_text("queued")
+                assert jobs.evaluate("element => element.scrollHeight > element.clientHeight")
+                jobs.evaluate("element => { element.scrollTop = element.scrollHeight; }")
+                assert jobs.evaluate("element => element.scrollTop") > 0
+                jobs.evaluate("element => { element.scrollTop = 0; }")
                 expect(page.locator("#account-runs")).to_be_hidden()
                 page.get_by_text("Account delivery results", exact=True).click()
                 expect(page.locator("#account-runs")).to_be_visible()
-                worker.run_once()
-                expect(jobs_row).to_contain_text("queued")
-                page.get_by_role("button", name="Refresh activity", exact=True).click()
+                with patch.object(plaid, "fetch", side_effect=PlaidFailure("PLAID_UNAVAILABLE", retryable=True)):
+                    assert worker.run_once()
+                with database.connect() as conn:
+                    conn.execute("UPDATE jobs SET available=0 WHERE id=?", (job_id,))
+                fetching, fetch_page, page_fetched, finish_fetch = (threading.Event() for _ in range(4))
+                fetch = plaid.fetch
+
+                def staged_fetch(token, cursor, *, report):
+                    fetching.set()
+                    if not fetch_page.wait(20):
+                        raise TimeoutError("Browser did not open the run.")
+                    report("Fetched transaction page 1 from Plaid.")
+                    page_fetched.set()
+                    if not finish_fetch.wait(20):
+                        raise TimeoutError("Browser did not confirm the progress update.")
+                    return fetch(token, cursor)
+
+                job_button = jobs_row.get_by_role("button", name=f"View job {job_id}", exact=True)
+                with patch.object(plaid, "fetch", side_effect=staged_fetch), ThreadPoolExecutor() as executor:
+                    running = executor.submit(worker.run_once)
+                    try:
+                        assert fetching.wait(10)
+                        expect(jobs_row).to_contain_text("queued")
+                        page.get_by_role("button", name="Refresh activity", exact=True).click()
+                        expect(jobs_row).to_contain_text("running")
+                        job_button.click()
+                        detail = page.get_by_role("dialog", name=f"Job {job_id}")
+                        expect(detail.get_by_role("status").first).to_contain_text("Fetching transaction updates from Plaid.")
+                        fetch_page.set()
+                        assert page_fetched.wait(10)
+                        expect(detail.get_by_role("status").first).to_contain_text("Fetched transaction page 1")
+                    finally:
+                        fetch_page.set()
+                        finish_fetch.set()
+                    assert running.result(timeout=10)
+                expect(detail.get_by_role("region", name="Job progress log")).to_contain_text("Delivery: Succeeded")
+                detail.get_by_role("button", name="Close").click()
+                expect(detail).to_be_hidden()
                 expect(jobs_row).to_contain_text("done")
+                expect(job_button).to_be_focused()
+                job_button.click()
+                job_log = detail.get_by_role("region", name="Job progress log")
+                expect(job_log).to_contain_text("Fetched transaction page 1")
+                expect(detail.get_by_role("button", name="Cancel job")).to_be_hidden()
+                detail.get_by_label("Run attempt").select_option(label="Attempt 1 · Failed")
+                expect(job_log).to_contain_text("PLAID_UNAVAILABLE")
+                expect(job_log).not_to_contain_text("Fetched transaction page 1")
+                page.keyboard.press("Escape")
+                expect(detail).to_be_hidden()
                 expect(page.locator("#account-runs")).to_be_visible()
                 expect(page.locator("#runs")).to_be_hidden()
                 expect(page.locator("#account-runs")).to_contain_text("exported_awaiting_importer")
@@ -297,6 +363,31 @@ def main():
                 assert exported_row[fields.index("firefly_account_id")] == "7"
                 assert exported_row[fields.index("firefly_account_name")] == "Test Checking"
                 assert "browser-hash" in (account_dir / "balance-history.txt").read_text(encoding="utf-8")
+                cancel_id = database.enqueue("bank-one", "test_cancel_running")
+                fetch_blocked, release_fetch = threading.Event(), threading.Event()
+
+                def blocked_fetch(token, cursor, *, report):
+                    fetch_blocked.set()
+                    if not release_fetch.wait(20):
+                        raise TimeoutError("Browser did not request cancellation.")
+                    return fetch(token, cursor)
+
+                with patch.object(plaid, "fetch", side_effect=blocked_fetch), ThreadPoolExecutor() as executor:
+                    running = executor.submit(worker.run_once)
+                    try:
+                        assert fetch_blocked.wait(10)
+                        page.get_by_role("button", name="Refresh activity", exact=True).click()
+                        page.get_by_role("button", name=f"View job {cancel_id}", exact=True).click()
+                        cancel_dialog = page.get_by_role("dialog", name=f"Job {cancel_id}")
+                        page.once("dialog", lambda dialog: dialog.accept())
+                        cancel_dialog.get_by_role("button", name="Cancel job").click()
+                        expect(cancel_dialog.get_by_role("status").first).to_contain_text("Cancellation requested")
+                    finally:
+                        release_fetch.set()
+                    assert running.result(timeout=10)
+                expect(cancel_dialog.get_by_role("status").first).to_contain_text("Cancelled")
+                expect(cancel_dialog.get_by_role("region", name="Job progress log")).to_contain_text("Cancellation requested")
+                cancel_dialog.get_by_role("button", name="Close").click()
                 page.get_by_text("Debug log & state export", exact=True).click()
                 assert "Check configuration: completed" in page.locator("#debug-log").input_value()
                 with page.expect_download() as diagnostics:
@@ -323,7 +414,7 @@ def main():
                 run_code.hover()
                 expect(hint).to_contain_text("Map each account or mark it ignored")
                 expect(page.locator("#runs")).to_contain_text("synthetic-request-id")
-                expect(page.locator("#runs .error-code")).not_to_contain_text("synthetic-request-id")
+                expect(page.locator("#runs .error-code").filter(has_text="synthetic-request-id")).to_have_count(0)
                 account_code = page.locator("#account-runs .error-code").get_by_text("DELIVERY_FAILED")
                 run_code.focus()
                 page.keyboard.press("Tab")
@@ -392,8 +483,46 @@ def main():
                 page.get_by_role("button", name="Profiles & accounts", exact=True).click()
                 expect(page.locator("#banks")).to_contain_text("Savings")
                 expect(page.locator("#banks")).to_contain_text("Unavailable")
+                page.locator("#profile-mode").select_option("direct")
+                direct_editor = page.locator("#direct-profile-editor")
+                direct_editor.locator(":scope > summary").click()
+                direct_editor.get_by_role("button", name="Add direct mode profile").click()
+                direct_card = direct_editor.locator(".direct-profile-card")
+                direct_card.get_by_label("Direct mode profile name").fill("savings-direct")
+                direct_card.get_by_label("Description source 1", exact=True).select_option("original_description")
+                direct_card.get_by_role("button", name="Move Description source down").first.click()
+                direct_card.get_by_label("Transaction date source 1", exact=True).select_option("authorized_date")
+                direct_card.get_by_role("button", name="Add transaction date source").click()
+                direct_card.get_by_label("Transaction date source 2", exact=True).select_option("date")
+                direct_card.get_by_label("Counterparty name").select_option("omit")
+                direct_card.get_by_role("button", name="Add notes source").click()
+                direct_card.get_by_label("Notes source 1").select_option("original_description")
+                direct_card.get_by_role("button", name="Add notes source").click()
+                direct_card.get_by_label("Notes source 2").select_option("payment_channel")
+                direct_card.get_by_label("Firefly tag templates").fill("%ACCOUNT_ALIAS%\nbatch-%BATCH_ID%")
+                page.get_by_role("button", name="Save profile", exact=True).click()
+                expect(page.locator("#status")).to_contain_text("Profile saved")
+                expect(direct_card.get_by_label("Description source 1", exact=True)).to_be_hidden()
+                direct_card.locator(":scope > summary").click()
+                expect(direct_card.get_by_label("Description source 1", exact=True)).to_have_value("name")
+                bank = page.locator("[data-bank=second-bank]")
+                bank.get_by_label("Firefly account ID", exact=True).fill("9")
+                bank.get_by_label("Account alias").fill("Emergency savings")
+                bank.get_by_label("Direct mode profile", exact=True).select_option("savings-direct")
+                bank.get_by_role("button", name="Save mappings").click()
+                expect(page.locator("#status")).to_contain_text("Mappings saved")
+                expect(bank.get_by_label("Direct mode profile", exact=True)).to_have_value("savings-direct")
+                saved_direct = database.profile("person-two")["config"]["direct_profiles"]["savings-direct"]
+                assert saved_direct == {"version": 2, "fields": {"description": ["name", "original_description"],
+                                        "date": ["authorized_date", "date"], "counterparty": "omit",
+                                        "notes": ["original_description", "payment_channel"]},
+                                        "tag_templates": ["%ACCOUNT_ALIAS%", "batch-%BATCH_ID%"]}
                 page.set_viewport_size({"width":390,"height":844})
-                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.evaluate("""
+                    [...document.querySelectorAll('#direct-profile-editor *')].filter(el =>
+                        el.getBoundingClientRect().right > innerWidth
+                    ).map(el => [el.tagName, el.className, el.getBoundingClientRect().right])
+                """)
                 # Exercise every remaining private API against the real HTTP app,
                 # not only the Flask in-process test client. All are synthetic.
                 boot = page.request.get(origin + "/api/bootstrap").json()
@@ -425,7 +554,7 @@ def main():
             request = Request(f"http://localhost:{webhook.server_port}/webhooks/plaid", data=raw, headers={"Plaid-Verification":token})
             with urlopen(request, timeout=10) as response:
                 assert response.status == 200
-            print("PASS: real-browser login, profile, Link stub, CSV export/history, encrypted export/import, second persona, mobile layout, logout and real signed HTTP webhook.")
+            print("PASS: real-browser login, profile, Link stub, CSV export/history, live job logs and attempts, cancellation, encrypted export/import, second persona, mobile layout, logout and real signed HTTP webhook.")
         finally:
             for service in services:
                 service.shutdown()

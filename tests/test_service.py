@@ -64,7 +64,7 @@ class FakePlaid:
             return {}
         raise AssertionError(path)
 
-    def fetch(self, token, cursor):
+    def fetch(self, token, cursor, *, report=None):
         self.fetches.append(cursor)
         return self.updates.pop(0) if self.updates else ([], [], [], cursor or "cursor-1")
 
@@ -433,6 +433,137 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(tags), 3)
         self.assertRegex(tags[2], r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
 
+    def test_direct_profile_maps_firefly_payload_and_renders_per_transaction_tags(self):
+        self.setup_bank()
+        direct = {"everyday": {
+            "fields": {"description": "name", "counterparty": "merchant_name", "date": "authorized_date",
+                       "book_date": "date", "category_name": "personal_finance_category.primary",
+                       "notes": "original_description", "internal_reference": "transaction_id", "tags": "payment_channel"},
+            "tag_templates": ["%ACCOUNT_ALIAS%", "%ACCOUNT_NAME%", "batch-%BATCH_ID%", "%DATE%",
+                              "posted-%TRANSACTION_DATE%", "%AUTHORIZED_DATE%", "%TRANSACTION_ID%"],
+        }}
+        config = {"mode": "direct", "dry_run": False, "firefly_url": "http://firefly.test",
+                  "firefly_token": "synthetic-token", "direct_profiles": direct}
+        profile = {"id": "person-one", "config": config}
+        self.assertEqual(self.post("/api/profiles", {**profile, "config": {**config,
+            "direct_profiles": {"bad": {"fields": {"amount": "name"}}}}}).status_code, 400)
+        self.assertEqual(self.post("/api/profiles", {**profile, "config": {**config,
+            "direct_profiles": {"bad": {"tag_templates": ["%NOT_A_FIELD%"]}}}}).status_code, 400)
+        self.assertEqual(self.post("/api/profiles", profile).status_code, 200)
+        path = "/api/connections/bank-one/configure"
+        account = {"firefly_account_id": 7, "currency": "CAD", "direct_profile": "everyday"}
+        self.assertEqual(self.post(path, {"accounts": {"checking": {**account, "direct_profile": "missing"}}}).status_code, 400)
+        self.assertEqual(self.post(path, {"accounts": {"checking": account}, "account_aliases": {"checking": "Daily"},
+                                         "firefly_tag_templates": ["Daily", "bank-tag"]}).status_code, 200)
+        self.assertEqual(self.post("/api/profiles", {**profile, "config": {**config, "direct_profiles": {}}}).status_code, 409)
+        self.assertEqual(self.post("/api/profiles", {**profile, "config": {"mode": "direct"}}).status_code, 200)
+        self.assertEqual(self.db.profile("person-one")["config"]["direct_profiles"], direct)
+        self.assertEqual(self.post("/api/profiles", profile).status_code, 200)
+
+        purchase = {**TX, "name": "Statement name", "merchant_name": "Store", "authorized_date": "2026-10-31",
+                    "personal_finance_category": {"primary": "FOOD"}, "original_description": "Bank memo", "payment_channel": "online"}
+        refund = {**TX, "transaction_id": "refund", "name": "Refund", "merchant_name": None, "amount": -5}
+        self.plaid.updates = [([purchase, refund], [], [], "cursor-direct")]
+        lookup, written = Mock(status_code=200), Mock(ok=True)
+        lookup.json.return_value = {"data": []}
+        written.json.return_value = {"data": {"id": "1"}}
+        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
+            self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
+        first, second = [call.kwargs["json"]["transactions"][0] for call in post.call_args_list]
+        with self.db.connect() as conn:
+            batch = conn.execute("SELECT id,created FROM batches").fetchone()
+        batch_date = time.strftime("%Y-%m-%d", time.gmtime(batch["created"]))
+        self.assertEqual(first, {"date": "2026-10-31", "book_date": TX["date"], "amount": "12.5",
+            "type": "withdrawal", "description": "Statement name", "source_id": "7", "destination_name": "Store",
+            "currency_code": "CAD", "external_id": "plaid:bank-one:tx-1", "notes": "Bank memo",
+            "category_name": "FOOD", "internal_reference": "tx-1",
+            "tags": ["Daily", "bank-tag", "Checking", f"batch-{batch['id']}", batch_date,
+                     f"posted-{TX['date']}", "2026-10-31", "tx-1", "online"]})
+        self.assertEqual((second["type"], second["date"], second["destination_id"], second["source_name"]),
+                         ("deposit", TX["date"], "7", "Refund"))
+        self.assertNotIn("notes", second)
+        self.assertNotIn("2026-10-31", second["tags"])
+        self.assertIn("refund", second["tags"])
+        document = self.post("/api/export", {"profile": "person-one", "encrypted": False}).json
+        other = Database(self.root / "direct-transfer.db", Fernet.generate_key().decode())
+        request = {"profile": "restored", "document": document}
+        preview = import_document(other, request, "sandbox", preview=True)
+        self.assertEqual(preview["direct_profiles"], ["everyday"])
+        self.assertEqual(preview["banks"][0]["account_mappings"][0]["direct_profile"], "everyday")
+        self.assertEqual(import_document(other, request, "sandbox"), 1)
+        self.assertEqual(other.profile("restored")["config"]["direct_profiles"], direct)
+        self.assertEqual(other.connection("bank-one")["config"]["accounts"]["checking"], account)
+
+    def test_direct_profile_requires_ordered_sources_and_keeps_incomplete_batch_for_retry(self):
+        self.setup_bank()
+        fields = {"description": ["name", "merchant_name"], "date": ["authorized_date", "date"],
+                  "counterparty": "omit", "notes": ["original_description", "payment_channel"]}
+        profile = {"version": 2, "fields": fields}
+        config = {"mode": "direct", "dry_run": False, "firefly_url": "http://firefly.test",
+                  "firefly_token": "synthetic-token", "direct_profiles": {"daily": profile}}
+        for invalid in ({"date": ["date"]}, {**fields, "description": []},
+                        {**fields, "date": ["date", "date"]}, {**fields, "description": ["description"]}):
+            response = self.post("/api/profiles", {"id": "person-one", "config": {
+                **config, "direct_profiles": {"daily": {**profile, "fields": invalid}}}})
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": config}).status_code, 200)
+        account = {"firefly_account_id": 7, "currency": "CAD", "direct_profile": "daily"}
+        path = "/api/connections/bank-one/configure"
+        self.assertEqual(self.post(path, {"accounts": {"checking": account}}).status_code, 200)
+
+        purchase = {**TX, "name": "Statement", "original_description": "POS PURCHASE", "payment_channel": "in store"}
+        refund = {**TX, "transaction_id": "refund", "amount": -5, "name": None, "merchant_name": "Store",
+                  "authorized_date": "2026-10-31"}
+        incomplete = {**TX, "transaction_id": "incomplete", "name": " ", "merchant_name": None}
+        self.plaid.updates = [([purchase, refund, incomplete], [], [], "cursor-required")]
+        lookup, written = Mock(status_code=200), Mock(ok=True)
+        lookup.json.return_value = {"data": []}
+        written.json.return_value = {"data": {"id": "1"}}
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": {**config, "dry_run": True}}).status_code, 200)
+        with patch("requests.Session.get") as read, patch("requests.Session.post") as write:
+            self.assertTrue(worker.run_once())
+        read.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(self.db.snapshot()["runs"][0]["error_code"], "DIRECT_DESCRIPTION_MISSING")
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM batches").fetchone()[0], 0)
+        self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": config}).status_code, 200)
+        self.db.enqueue("bank-one", "live_required_sources")
+        self.plaid.updates = [([purchase, refund, incomplete], [], [], "cursor-required")]
+        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
+            self.assertTrue(worker.run_once())
+            first, second = [call.kwargs["json"]["transactions"][0] for call in post.call_args_list]
+            self.assertEqual(first["description"], "Statement")
+            self.assertEqual(first["date"], TX["date"])
+            self.assertEqual(first["source_id"], "7")
+            self.assertNotIn("destination_name", first)
+            self.assertEqual(first["notes"], "Original bank description: POS PURCHASE\nPayment channel: in store")
+            self.assertEqual(second["description"], "Store")
+            self.assertEqual(second["date"], "2026-10-31")
+            self.assertEqual(second["destination_id"], "7")
+            self.assertNotIn("source_name", second)
+            self.assertNotIn("notes", second)
+            snapshot = self.db.snapshot()
+            self.assertEqual(snapshot["runs"][0]["status"], "awaiting_configuration")
+            self.assertEqual(snapshot["runs"][0]["error_code"], "DIRECT_DESCRIPTION_MISSING")
+            self.assertEqual(snapshot["account_runs"][0]["counts"]["delivered"], 2)
+            self.assertEqual(snapshot["account_runs"][0]["review_external_id"], "plaid:bank-one:incomplete")
+            with self.db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM batches").fetchone()[0], "pending")
+
+            fields["description"].append("transaction_id")
+            self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": config}).status_code, 200)
+            self.db.enqueue("bank-one", "retry_missing_source")
+            self.assertTrue(worker.run_once())
+            self.assertEqual(post.call_count, 3)
+            self.assertEqual(post.call_args.kwargs["json"]["transactions"][0]["description"], "incomplete")
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM batches ORDER BY id LIMIT 1").fetchone()[0], "delivered")
+        firefly = Firefly(Mock(), "http://firefly.test", "synthetic", direct_profiles={"daily": profile})
+        with self.assertRaisesRegex(SyncError, "DIRECT_DATE_MISSING"):
+            firefly.transaction_payload({**TX, "date": ""}, account, "synthetic")
+
     def test_atomic_csv_marks_rollback_before_commit(self):
         with self.assertRaises(RuntimeError):
             with CsvDeliveryStore(self.db.path) as store:
@@ -546,16 +677,88 @@ class ServiceTests(unittest.TestCase):
     def test_job_lease_coalescing_expiry_and_fencing(self):
         self.setup_bank()
         job = self.db.claim()
+        path = f"/api/jobs/{job['id']}"
+        self.assertEqual(self.app.test_client().get(path, base_url=BASE).status_code, 401)
+        self.assertEqual(self.webhook.get(path).status_code, 404)
+        self.assertEqual(self.admin.get("/api/jobs/0", base_url=BASE).status_code, 404)
         self.assertIsNone(self.db.claim())
         self.db.enqueue("bank-one", "another_event")
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT again FROM jobs WHERE id=?", (job["id"],)).fetchone()[0], 1)
+            run_id = conn.execute("""INSERT INTO runs(job_id,bank_key,trigger,started,status,attempt)
+                VALUES (?,?,?,?,?,?)""", (job["id"], job["bank_key"], job["trigger"], time.time(), "running", 1)).lastrowid
+            conn.executemany("INSERT INTO jobs(bank_key,trigger,state,available) VALUES (?,'past_job','done',0)",
+                             [(job["bank_key"],)] * 200)
+        self.assertEqual(self.db.snapshot()["jobs"][0]["id"], job["id"])
+        Worker(self.db, self.plaid, self.root / "exports").record_progress(run_id, "Test progress.")
+        current = self.admin.get(path, base_url=BASE).json
+        self.assertNotIn("lease_token", current["job"])
+        self.assertEqual([event["message"] for event in current["events"]], ["Test progress."])
+        with self.db.connect() as conn:
             conn.execute("UPDATE jobs SET lease_until=0")
         recovered = self.db.claim()
         self.assertEqual(job["id"], recovered["id"])
+        current = self.admin.get(path, base_url=BASE).json
+        self.assertEqual(current["job"]["attempts"], 2)
+        self.assertIsNone(current["run"])
+        self.assertEqual(current["events"], [])
+        previous = self.admin.get(f"{path}?run={run_id}", base_url=BASE).json
+        self.assertEqual(previous["events"][0]["message"], "Test progress.")
+        self.assertEqual(self.admin.get(f"{path}?run=0", base_url=BASE).status_code, 404)
         with self.assertRaises(RuntimeError):
             self.db.lease(job)
         self.db.lease(recovered)
+
+    def test_running_job_cancellation_keeps_staged_work_and_releases_the_bank(self):
+        self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        job_id = self.db.snapshot()["jobs"][0]["id"]
+        path = f"/api/jobs/{job_id}"
+        self.assertEqual(self.admin.post(path + "/cancel", json={}, headers={"Origin": BASE}, base_url=BASE).status_code, 403)
+        stage = worker.stage
+
+        def cancel_after_staging(*args, **kwargs):
+            batch = stage(*args, **kwargs)
+            self.assertEqual(self.post(path + "/cancel", {}).status_code, 200)
+            self.assertEqual(self.post(path + "/cancel", {}).status_code, 200)
+            pending = self.admin.get(path, base_url=BASE).json["job"]
+            self.assertEqual(pending["state"], "running")
+            self.assertIsNotNone(pending["cancel_requested"])
+            self.assertIsNone(self.db.claim())
+            # New webhooks can still request a follow-up while this lease is held.
+            self.assertEqual(self.db.enqueue("bank-one", "new_webhook"), job_id)
+            return batch
+
+        with patch.object(worker, "stage", side_effect=cancel_after_staging):
+            self.assertTrue(worker.run_once())
+        detail = self.admin.get(path, base_url=BASE).json
+        self.assertEqual(detail["job"]["state"], "cancelled")
+        self.assertEqual(detail["run"]["status"], "cancelled")
+        self.assertEqual(detail["run"]["delivery_status"], "cancelled")
+        self.assertEqual(list((self.root / "exports").rglob("*.csv")), [])
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM batches").fetchone()[0], "pending")
+        follow_up = self.db.snapshot()["jobs"][0]
+        self.assertNotEqual(follow_up["id"], job_id)
+        self.assertEqual(follow_up["trigger"], "coalesced_webhook")
+        self.assertTrue(worker.run_once())
+        self.assertEqual(len(list((self.root / "exports").rglob("*.csv"))), 1)
+
+    def test_cancelled_job_with_expired_lease_is_not_retried(self):
+        self.setup_bank()
+        queued_id = self.db.snapshot()["jobs"][0]["id"]
+        self.assertEqual(self.post(f"/api/jobs/{queued_id}/cancel", {}).status_code, 200)
+        self.assertIsNone(self.db.claim())
+        self.db.enqueue("bank-one", "new_sync")
+        job = self.db.claim()
+        path = f"/api/jobs/{job['id']}"
+        self.assertEqual(self.post(path + "/cancel", {}).status_code, 200)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE jobs SET lease_until=0 WHERE id=?", (job["id"],))
+        self.assertIsNone(self.db.claim())
+        detail = self.admin.get(path, base_url=BASE).json
+        self.assertEqual(detail["job"]["state"], "cancelled")
+        self.assertEqual(detail["job"]["attempts"], 1)
 
     def test_encrypted_export_import_and_migration_preserves_legacy_cursor(self):
         self.setup_bank()
@@ -686,8 +889,12 @@ class PaginationTests(unittest.TestCase):
                 raise page
             return page
         client.call = call
-        self.assertEqual(client.fetch("synthetic", "initial"), ([], [], [], "done"))
+        progress = []
+        self.assertEqual(client.fetch("synthetic", "initial", report=progress.append), ([], [], [], "done"))
         self.assertEqual(cursors, ["initial", "page", "initial"])
+        self.assertEqual(progress, ["Fetched transaction page 1 from Plaid.",
+            "Plaid changed the results during pagination. The partial pull was discarded.",
+            "Fetched transaction page 1 from Plaid."])
 
 
 if __name__ == "__main__":

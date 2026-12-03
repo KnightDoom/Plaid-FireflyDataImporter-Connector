@@ -21,6 +21,10 @@ class DatabaseKeyError(ValueError):
     """The configured SQLite encryption key is missing or malformed."""
 
 
+class JobCancelled(RuntimeError):
+    """The administrator requested cancellation at a worker checkpoint."""
+
+
 def sqlite_error_detail(error):
     # Extended SQLite codes retain the primary code in the low byte.
     code = getattr(error, "sqlite_errorcode", 0) & 0xff
@@ -81,7 +85,7 @@ class Database:
                     trigger TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
                     attempts INTEGER NOT NULL DEFAULT 0, available REAL NOT NULL, triggered_at REAL,
                     lease_until REAL, lease_token TEXT, again INTEGER NOT NULL DEFAULT 0,
-                    last_error TEXT);
+                    last_error TEXT, cancel_requested REAL);
                 CREATE UNIQUE INDEX IF NOT EXISTS active_job ON jobs(bank_key)
                     WHERE state IN ('queued','running');
                 CREATE TABLE IF NOT EXISTS batches (
@@ -97,11 +101,16 @@ class Database:
                     id INTEGER PRIMARY KEY, job_id INTEGER, bank_key TEXT NOT NULL,
                     trigger TEXT NOT NULL, started REAL NOT NULL, finished REAL,
                     status TEXT NOT NULL, error_code TEXT, request_id TEXT,
-                    sync_status TEXT, delivery_status TEXT);
+                    sync_status TEXT, delivery_status TEXT, attempt INTEGER);
+                CREATE INDEX IF NOT EXISTS runs_by_job ON runs(job_id);
+                CREATE TABLE IF NOT EXISTS run_events (
+                    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    at REAL NOT NULL, message TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS run_events_by_run ON run_events(run_id);
                 CREATE TABLE IF NOT EXISTS account_runs (
                     id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
                     account_id TEXT NOT NULL, status TEXT NOT NULL, counts TEXT NOT NULL,
-                    error_code TEXT, output_path TEXT);
+                    error_code TEXT, output_path TEXT, review_external_id TEXT);
                 CREATE TABLE IF NOT EXISTS receipts (
                     digest TEXT PRIMARY KEY, received REAL NOT NULL, item_id TEXT,
                     webhook_type TEXT, webhook_code TEXT, outcome TEXT NOT NULL);
@@ -126,8 +135,9 @@ class Database:
             for column, declaration in (("replay_job_id", "INTEGER"), ("replay_start", "TEXT")):
                 if column not in batch_columns:
                     db.execute(f"ALTER TABLE batches ADD COLUMN {column} {declaration}")
-            for table, columns in (("jobs", {"triggered_at": "REAL"}),
-                                   ("runs", {"sync_status": "TEXT", "delivery_status": "TEXT"})):
+            for table, columns in (("jobs", {"triggered_at": "REAL", "cancel_requested": "REAL"}),
+                                   ("runs", {"sync_status": "TEXT", "delivery_status": "TEXT", "attempt": "INTEGER"}),
+                                   ("account_runs", {"review_external_id": "TEXT"})):
                 existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
                 for column, declaration in columns.items():
                     if column not in existing:
@@ -197,9 +207,9 @@ class Database:
         row = db.execute("SELECT enabled,status FROM connections WHERE key=?", (bank_key,)).fetchone()
         if not row or not row["enabled"] or row["status"] == "disconnected":
             return None
-        active = db.execute("SELECT id,state,trigger FROM jobs WHERE bank_key=? AND state IN ('queued','running')", (bank_key,)).fetchone()
+        active = db.execute("SELECT id,state,trigger,cancel_requested FROM jobs WHERE bank_key=? AND state IN ('queued','running')", (bank_key,)).fetchone()
         if active:
-            if active["state"] == "running" or active["trigger"].startswith("replay_from_"):
+            if active["state"] == "running" or active["cancel_requested"] or active["trigger"].startswith("replay_from_"):
                 db.execute("UPDATE jobs SET again=1 WHERE id=?", (active["id"],))
             return active["id"]
         now = time.time()
@@ -209,6 +219,12 @@ class Database:
     def claim(self):
         now = time.time()
         with self.connect(True) as db:
+            abandoned = db.execute("""SELECT id,bank_key,again,attempts FROM jobs WHERE cancel_requested IS NOT NULL
+                AND state IN ('queued','running') AND (state='queued' OR lease_until<?)""", (now,)).fetchall()
+            for job in abandoned:
+                db.execute("""UPDATE runs SET status='cancelled',finished=? WHERE job_id=? AND attempt=?
+                    AND status IN ('running','interrupted_restore')""", (now, job["id"], job["attempts"]))
+                self.finish_cancelled_job(db, job)
             db.execute("UPDATE jobs SET state='queued',lease_token=NULL WHERE state='running' AND lease_until<?", (now,))
             row = db.execute("""SELECT jobs.* FROM jobs JOIN connections ON connections.key=jobs.bank_key
                 WHERE jobs.state='queued' AND available<=? AND connections.enabled=1
@@ -219,11 +235,49 @@ class Database:
             db.execute("UPDATE jobs SET state='running',attempts=attempts+1,lease_until=?,lease_token=? WHERE id=?", (now + 180, token, row["id"]))
             return {**dict(row), "lease_token": token, "attempts": row["attempts"] + 1}
 
-    def lease(self, job):
+    def lease(self, job, *, check_cancel=False):
         with self.connect(True) as db:
-            updated = db.execute("UPDATE jobs SET lease_until=? WHERE id=? AND lease_token=? AND state='running' AND lease_until>?", (time.time() + 180, job["id"], job["lease_token"], time.time())).rowcount
-        if not updated:
-            raise RuntimeError("Job lease lost.")
+            now = time.time()
+            active = db.execute("""SELECT cancel_requested FROM jobs WHERE id=? AND lease_token=?
+                AND state='running' AND lease_until>?""", (job["id"], job["lease_token"], now)).fetchone()
+            if not active:
+                raise RuntimeError("Job lease lost.")
+            if check_cancel and active["cancel_requested"] is not None:
+                raise JobCancelled()
+            db.execute("UPDATE jobs SET lease_until=? WHERE id=?", (now + 180, job["id"]))
+
+    def finish_cancelled_job(self, db, job):
+        db.execute("UPDATE jobs SET state='cancelled',last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=?", (job["id"],))
+        if job["again"]:
+            self.enqueue(job["bank_key"], "coalesced_webhook", db)
+
+    def job_detail(self, job_id, run_id=None):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            job = db.execute("""SELECT id,bank_key,trigger,state,attempts,available,last_error,cancel_requested
+                FROM jobs WHERE id=?""", (job_id,)).fetchone()
+            if not job:
+                return None
+            runs = db.execute("""SELECT id,attempt,started,finished,status,error_code,request_id,sync_status,delivery_status
+                FROM runs WHERE job_id=? ORDER BY id DESC""", (job_id,)).fetchall()
+            run = runs[0] if runs else None
+            # A newly claimed attempt may not have inserted its run yet.
+            if job["state"] == "running" and run and run["attempt"] != job["attempts"]:
+                run = None
+            if run_id is not None:
+                run = next((row for row in runs if row["id"] == run_id), None)
+                if run is None:
+                    return None
+            events = []
+            if run:
+                events = [dict(row) for row in db.execute("""SELECT at,message FROM run_events
+                    WHERE run_id=? ORDER BY id""", (run["id"],))]
+        return {
+            "job": dict(job),
+            "run": dict(run) if run else None,
+            "attempts": [{key: row[key] for key in ("id", "attempt", "status", "finished")} for row in runs],
+            "events": events,
+        }
 
     def snapshot(self):
         with self.connect() as db:
@@ -232,10 +286,17 @@ class Database:
             connections = [dict(row) for row in db.execute("SELECT * FROM connections ORDER BY profile,key")]
             hashes = {row["item_key"]: cursor_hash(row["cursor"]) for row in db.execute("SELECT item_key,cursor FROM cursors")}
             history = {}
-            for table in ("runs", "jobs", "link_sessions", "receipts", "audit"):
+            for table in ("runs", "link_sessions", "receipts", "audit"):
                 columns = {"link_sessions": "id,profile,bank_key,mode,state,created,expires,link_session_id,error_code,completed"}.get(table, "*")
                 order = "received" if table == "receipts" else "created" if table == "link_sessions" else "id"
                 history[table] = [dict(row) for row in db.execute(f"SELECT {columns} FROM {table} ORDER BY {order} DESC LIMIT 200")]
+            # Include older running jobs even when more than 200 newer jobs have been queued.
+            running_jobs = db.execute("""SELECT * FROM jobs WHERE state IN ('queued','running') AND state='running'
+                ORDER BY id DESC LIMIT 200""").fetchall()
+            running_ids = {row["id"] for row in running_jobs}
+            recent_jobs = db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 200")
+            jobs = running_jobs + [row for row in recent_jobs if row["id"] not in running_ids]
+            history["jobs"] = [dict(row) for row in jobs[:200]]
             history["account_runs"] = [dict(row) for row in db.execute("""
                 SELECT account_runs.*, jobs.triggered_at FROM account_runs
                 JOIN runs ON runs.id = account_runs.run_id
