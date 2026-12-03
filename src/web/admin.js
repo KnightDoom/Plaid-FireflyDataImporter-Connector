@@ -881,6 +881,8 @@ function clearJobDetail() {
   $("job-state").textContent = "";
   $("job-refresh-error").textContent = "";
   $("job-events").replaceChildren();
+  $("job-accounts").replaceChildren();
+  $("job-account-results").hidden = true;
   $("job-attempt-control").hidden = true;
   cancelJob.hidden = true;
   jobLog.hidden = true;
@@ -909,6 +911,7 @@ jobAttempt.addEventListener("change", () => {
   clearTimeout(jobDetail.timer);
   jobDetail = {...jobDetail, selectedRun:jobAttempt.value};
   jobLog.hidden = true;
+  $("job-account-results").hidden = true;
   refreshJobDetail(jobDetail);
 });
 
@@ -931,7 +934,28 @@ cancelJob.addEventListener("click", async () => {
   }
 });
 
-function renderJobDetail(selection, {job, run, attempts, events}) {
+function renderJobAccounts(selection, bankKey, results) {
+  const section = $("job-account-results");
+  section.hidden = !results.length;
+  const snapshot = JSON.stringify(results);
+  if (selection.accounts === snapshot) return;
+  selection.accounts = snapshot;
+  const bank = state?.connections.find(connection => connection.key === bankKey);
+  const names = new Map((bank?.metadata || []).map(account => [account.account_id, account.name]));
+  const rows = [...results].sort((a, b) =>
+    Number(Boolean(b.error_code || b.diagnostic)) - Number(Boolean(a.error_code || a.diagnostic)));
+  table("job-accounts", ["Account", "Result", "Delivered / review", "Details"], rows.map(row => {
+    const name = bank?.config.account_aliases?.[row.account_id] || names.get(row.account_id);
+    const detail = row.diagnostic || (Object.hasOwn(errorHelp, row.error_code) ? errorHelp[row.error_code] : "");
+    const lines = [detail, row.error_code,
+      row.review_external_id && `Transaction reference: ${row.review_external_id}`,
+      row.output_path && `Output: ${row.output_path}`].filter(Boolean);
+    return [name ? `${name} · ${row.account_id}` : row.account_id, row.status.replaceAll("_", " "),
+      `${row.counts.delivered} / ${row.counts.review}`, lines.join("\n") || "—"];
+  }));
+}
+
+function renderJobDetail(selection, {job, run, attempts, events, account_results:accountResults}) {
   const options = '<option value="">Latest attempt</option>' + attempts.map(attempt => {
     const label = attempt.attempt ? `Attempt ${attempt.attempt}` : `Run ${attempt.id}`;
     const outcome = attempt.finished ? runOutcomeLabels[attempt.status] || attempt.status
@@ -962,6 +986,7 @@ function renderJobDetail(selection, {job, run, attempts, events}) {
   }
   const message = status.join(" · ");
   if ($("job-state").textContent !== message) $("job-state").textContent = message;
+  renderJobAccounts(selection, job.bank_key, accountResults);
   const entries = [];
   if (run) {
     const label = run.attempt ? `Attempt ${run.attempt} started (run ${run.id}).` : `Run ${run.id} started.`;

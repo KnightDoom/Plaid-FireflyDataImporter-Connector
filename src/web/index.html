@@ -82,11 +82,13 @@
     </section>
     <section id="view-history" tabindex="-1" aria-label="Activity &amp; results" hidden>
       <div class="toolbar"><button id="refresh-activity" type="button" class="secondary" aria-description="Reload jobs, runs, delivery results, webhook receipts and the rest of the activity history.">Refresh activity</button></div>
-      <details class="panel activity-panel"><summary>Debug log &amp; state export</summary>
+      <details class="panel activity-panel"><summary id="debug-heading">Debug log &amp; state export</summary>
+        <div class="scroll" role="region" aria-labelledby="debug-heading" tabindex="0">
         <p class="help">Export recent browser actions and a summary of the current editor and service state. Credentials, account identifiers, balances and pasted configuration are excluded.</p>
         <label>Debug log<textarea id="debug-log" rows="8" readonly spellcheck="false"></textarea></label>
         <div class="toolbar"><button id="export-debug-state" class="secondary" aria-description="Download a redacted summary of the editor, service state and recent browser actions.">Export state JSON</button><button id="copy-debug-state" class="secondary" aria-description="Copy the redacted editor and service summary to the clipboard.">Copy state</button><button id="download-debug-log" class="secondary" aria-description="Save recent browser actions and outcomes to a text file.">Download debug log</button><button id="copy-debug-log" class="secondary" aria-description="Copy recent browser actions and outcomes to the clipboard.">Copy log</button><button id="clear-debug-log" class="secondary" aria-description="Clear the browser’s current log.">Clear debug log</button></div>
         <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
+        </div>
       </details>
       <details class="panel activity-panel" open>
         <summary id="jobs-heading">Jobs</summary>
@@ -106,17 +108,21 @@
         <label id="job-attempt-control" hidden>Run attempt
           <select id="job-attempt"></select>
         </label>
+        <section id="job-account-results" hidden>
+          <h3 id="job-accounts-heading">Delivery by account</h3>
+          <div id="job-accounts" class="scroll" role="region" aria-labelledby="job-accounts-heading" tabindex="0"></div>
+        </section>
         <div id="job-log" class="scroll" role="region" aria-label="Job progress log" tabindex="0" hidden>
           <ol id="job-events"></ol>
         </div>
         <button id="cancel-job" type="button" class="danger" hidden>Cancel job</button>
       </dialog>
-      <details class="panel activity-panel"><summary>Pull runs</summary><p>Data sync and delivery are tracked separately. For partial delivery, check the account results below.</p><div id="runs" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Account delivery results</summary><p>Trigger times use your browser’s timezone. CSV exports await confirmation from Data Importer.</p><div id="account-runs" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Link sessions</summary><div id="sessions" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Verified webhook receipts</summary><div id="receipts" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Administrator audit history</summary><div id="audit" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary id="runs-heading">Pull runs</summary><p>Data sync and delivery are tracked separately. For partial delivery, check the account results below.</p><div id="runs" class="scroll" role="region" aria-labelledby="runs-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="account-runs-heading">Account delivery results</summary><p>Trigger times use your browser’s timezone. CSV exports await confirmation from Data Importer.</p><div id="account-runs" class="scroll" role="region" aria-labelledby="account-runs-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="reviews-heading">Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll" role="region" aria-labelledby="reviews-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="sessions-heading">Link sessions</summary><div id="sessions" class="scroll" role="region" aria-labelledby="sessions-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="receipts-heading">Verified webhook receipts</summary><div id="receipts" class="scroll" role="region" aria-labelledby="receipts-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="audit-heading">Administrator audit history</summary><div id="audit" class="scroll" role="region" aria-labelledby="audit-heading" tabindex="0"></div></details>
     </section>
     <section id="view-transfer" hidden>
       <div class="panel"><h2>Database &amp; complete recovery</h2>

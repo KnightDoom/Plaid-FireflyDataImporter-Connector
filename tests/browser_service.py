@@ -338,10 +338,12 @@ def main():
                 job_button.click()
                 job_log = detail.get_by_role("region", name="Job progress log")
                 expect(job_log).to_contain_text("Fetched transaction page 1")
+                expect(detail.get_by_role("region", name="Delivery by account")).to_contain_text("no updates")
                 expect(detail.get_by_role("button", name="Cancel job")).to_be_hidden()
                 detail.get_by_label("Run attempt").select_option(label="Attempt 1 · Failed")
                 expect(job_log).to_contain_text("PLAID_UNAVAILABLE")
                 expect(job_log).not_to_contain_text("Fetched transaction page 1")
+                expect(detail.get_by_role("region", name="Delivery by account")).to_be_hidden()
                 page.keyboard.press("Escape")
                 expect(detail).to_be_hidden()
                 expect(page.locator("#account-runs")).to_be_visible()
@@ -404,11 +406,26 @@ def main():
                 unknown_code = "FUTURE_PROVIDER_CODE <script>"
                 with database.connect() as conn:
                     conn.execute("UPDATE runs SET request_id=? WHERE error_code='MAPPING_REQUIRED'", ("synthetic-request-id",))
-                    conn.execute("UPDATE account_runs SET error_code='DELIVERY_FAILED', output_path=NULL WHERE id=(SELECT MAX(id) FROM account_runs)")
+                    conn.execute("""UPDATE account_runs SET error_code='DELIVERY_FAILED', status='failed', output_path=NULL,
+                        diagnostic='Firefly rejected the transaction (HTTP 422). Check To account name.'
+                        WHERE id=(SELECT MAX(id) FROM account_runs)""")
                     conn.execute("UPDATE link_sessions SET error_code='ITEM_LOGIN_REQUIRED' WHERE bank_key='bank-one'")
                     conn.execute("UPDATE jobs SET last_error=? WHERE id=(SELECT MAX(id) FROM jobs)", (unknown_code,))
                     conn.execute("INSERT INTO receipts VALUES (?,?,?,?,?,?)", ("fixture", 1, "item-one", "ITEM", "ERROR", "queued"))
+                    conn.executemany("INSERT INTO audit(at,action,target) VALUES (1,'fixture',?)", [(str(i),) for i in range(40)])
                 page.get_by_role("button", name="Refresh activity", exact=True).click()
+                expect(page.get_by_role("button", name="Refresh activity", exact=True)).to_be_enabled()
+                scroll_regions = page.locator(".activity-panel > .scroll")
+                assert scroll_regions.count() == 8
+                assert scroll_regions.evaluate_all("""regions => regions.every(region =>
+                    getComputedStyle(region).overflowY === 'auto' && getComputedStyle(region).maxHeight !== 'none'
+                )""")
+                page.locator("#audit-heading").click()
+                assert page.locator("#audit").evaluate("el => el.scrollHeight > el.clientHeight")
+                job_button.click()
+                expect(detail.get_by_role("region", name="Delivery by account")).to_contain_text("HTTP 422")
+                expect(detail.get_by_role("region", name="Delivery by account")).to_contain_text("To account name")
+                detail.get_by_role("button", name="Close").click()
                 page.get_by_text("Pull runs", exact=True).click()
                 run_code = page.locator("#runs .error-code").get_by_text("MAPPING_REQUIRED")
                 run_code.hover()
@@ -419,6 +436,8 @@ def main():
                 run_code.focus()
                 page.keyboard.press("Tab")
                 expect(page.locator("summary").get_by_text("Account delivery results", exact=True)).to_be_focused()
+                page.keyboard.press("Tab")
+                expect(page.locator("#account-runs")).to_be_focused()
                 page.keyboard.press("Tab")
                 expect(account_code).to_be_focused()
                 expect(hint).to_contain_text("Check its logs for the matching run number")

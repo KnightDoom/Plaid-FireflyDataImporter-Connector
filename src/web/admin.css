@@ -109,17 +109,17 @@
 .bank table{min-width:860px}
 .activity-panel summary{font-size:1.1rem}
 .activity-panel:not([open]) summary{margin-bottom:0}
-#jobs {
+.activity-panel > .scroll, #job-accounts {
   max-height: min(26rem, 50vh);
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
-#jobs table {
+.activity-panel > .scroll table, #job-accounts table {
   min-width: 38rem;
   border-collapse: separate;
   border-spacing: 0;
 }
-#jobs th {
+.activity-panel > .scroll th, #job-accounts th {
   position: sticky;
   top: 0;
   background: var(--surface);
@@ -132,7 +132,7 @@
   white-space: nowrap;
 }
 #job-dialog {
-  width: min(42rem, calc(100% - 24px));
+  width: min(52rem, calc(100% - 24px));
   max-height: calc(100% - 24px);
   padding: 18px;
   background: var(--surface);
@@ -153,6 +153,10 @@
 #job-refresh-error:empty { display: none; }
 #job-attempt { width: auto; max-width: 100%; }
 #cancel-job { margin-top: 14px; }
+#job-account-results { margin: 14px 0; }
+#job-account-results h3 { margin: 0 0 8px; }
+#job-accounts { max-height: min(18rem, 35vh); }
+#job-accounts td:last-child { white-space: pre-line; }
 #job-log {
   max-height: min(22rem, 45vh);
   overscroll-behavior: contain;

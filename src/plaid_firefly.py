@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import uuid
@@ -44,6 +45,67 @@ class DirectSourceError(SyncError):
     def __init__(self, code, external_id):
         super().__init__(code)
         self.external_id = external_id
+
+
+class DeliveryError(SyncError):
+    """A delivery failure with a diagnostic safe to show in admin job history."""
+
+    def __init__(self, message, diagnostic=None, *, external_id=None):
+        super().__init__(message)
+        self.diagnostic = diagnostic or message
+        self.external_id = external_id
+
+
+FIREFLY_FIELDS = {
+    "transactions": "transaction payload", "type": "transaction type",
+    "source_id": "From account ID", "source_name": "From account name",
+    "destination_id": "To account ID", "destination_name": "To account name",
+    "currency_id": "currency ID", "currency_code": "currency code",
+    "amount": "amount", "description": "description", "date": "transaction date",
+    "book_date": "book date", "process_date": "process date", "notes": "notes",
+    "category_id": "category ID", "category_name": "category name",
+    "tags": "tags", "external_id": "external ID", "internal_reference": "internal reference",
+}
+
+
+def firefly_write_diagnostic(response):
+    status = response.status_code
+    message = f"Firefly rejected the transaction (HTTP {status})."
+    if status == 422:
+        try:
+            errors = response.json().get("errors")
+        except (AttributeError, ValueError):
+            errors = None
+        if isinstance(errors, dict):
+            fields = {}
+            unresolved_accounts = {}
+            for key, messages in errors.items():
+                # Keep only API field names. Firefly can echo transaction values in its messages.
+                field = re.sub(r"^transactions\.\d+\.", "", key) if isinstance(key, str) else ""
+                if re.fullmatch(r"tags\.\d+", field):
+                    field = "tags"
+                if field in FIREFLY_FIELDS:
+                    fields[field] = FIREFLY_FIELDS[field]
+                account = {"source_id": "From account", "source_name": "From account",
+                           "destination_id": "To account", "destination_name": "To account"}.get(field)
+                if account and isinstance(messages, list) and any(
+                    isinstance(value, str) and re.search(r"could not find a valid|need to get a valid", value, re.I)
+                    for value in messages
+                ):
+                    unresolved_accounts[account] = None
+            if fields:
+                if unresolved_accounts:
+                    message += " Firefly could not resolve the " + " or ".join(unresolved_accounts) + "."
+                return message + " Check " + ", ".join(fields.values()) + " in the account mapping or delivery profile."
+        return message + " Firefly reported a validation error. Check the account mapping and delivery profile."
+    hint = {
+        401: "Check the Firefly API token.",
+        403: "Check the Firefly token permissions and account access.",
+        404: "Check the Firefly base URL and reverse proxy configuration.",
+        409: "Check for a conflicting or duplicate transaction in Firefly.",
+        429: "Firefly rate-limited the request.",
+    }.get(status, "Check the Firefly server logs for this attempt." if status >= 500 else "")
+    return f"{message} {hint}".rstrip()
 
 
 def required(name: str) -> str:
@@ -293,10 +355,14 @@ class Firefly:
                                         params={"query": f'external_id:"{ext_id}"'}, timeout=45)
         except requests.RequestException as exc:
             FIREFLY_LOG.warning("Firefly transaction lookup failed (%s). Check the configured URL and connectivity.", type(exc).__name__)
-            raise SyncError("Firefly search failed due to a network error") from exc
+            raise DeliveryError("Firefly search failed due to a network error",
+                                f"Firefly duplicate check failed ({type(exc).__name__}). Check the URL and connectivity.",
+                                external_id=ext_id) from exc
         if response.status_code != 200:
             FIREFLY_LOG.warning("Firefly transaction lookup returned HTTP %d.", response.status_code)
-            raise SyncError(f"Firefly search failed with HTTP {response.status_code}")
+            raise DeliveryError(f"Firefly search failed with HTTP {response.status_code}",
+                                f"Firefly duplicate check returned HTTP {response.status_code}. Check the URL and API token.",
+                                external_id=ext_id)
         try:
             groups = response.json()["data"]
             if not isinstance(groups, list):
@@ -310,20 +376,22 @@ class Firefly:
                         return firefly_group_id(group["id"])
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             FIREFLY_LOG.warning("Firefly transaction lookup returned an unreadable or incomplete response. Delivery will wait for a verified lookup.")
-            raise SyncError("Firefly search response could not be verified") from exc
+            raise DeliveryError("Firefly search response could not be verified",
+                                "Firefly returned an unreadable duplicate-check response. Delivery requires a verified lookup.",
+                                external_id=ext_id) from exc
         return None
 
     def transaction_payload(self, tx, mapping, ext_id, *, direct_tag_values=None):
         value = Decimal(str(tx["amount"]))
         if value == 0:
             FIREFLY_LOG.warning("Firefly delivery requires a mapping rule for zero-value transactions.")
-            raise SyncError("Zero-value transactions require an explicit mapping rule")
+            raise DeliveryError("Zero-value transactions require an explicit mapping rule", external_id=ext_id)
         account_id = str(mapping["firefly_account_id"])
         counterparty = display_name(tx)
         currency = tx.get("iso_currency_code") or mapping.get("currency")
         if not currency:
             FIREFLY_LOG.warning("Firefly delivery requires a supported transaction currency or mapped account currency.")
-            raise SyncError("Missing supported ISO currency; configure account currency")
+            raise DeliveryError("Missing supported ISO currency; configure account currency", external_id=ext_id)
         part: dict[str, Any] = {
             "type": "withdrawal" if value > 0 else "deposit",
             "amount": amount_string(tx["amount"]),
@@ -334,7 +402,7 @@ class Firefly:
         if profile_name := mapping.get("direct_profile"):
             profile = self.direct_profiles.get(profile_name)
             if profile is None:
-                raise SyncError("PROFILE_INCOMPLETE")
+                raise DeliveryError("PROFILE_INCOMPLETE", "The assigned Direct Mode Profile does not exist.", external_id=ext_id)
             overrides, missing = direct_payload_overrides(tx, profile, counterparty)
             if missing:
                 raise DirectSourceError(missing, ext_id)
@@ -344,7 +412,8 @@ class Firefly:
                 custom_tags = direct_tags(profile_name, profile.get("tag_templates", []),
                                           direct_tag_values or self.direct_tag_values, tx)
             except ValueError:
-                raise SyncError("PROFILE_INCOMPLETE") from None
+                raise DeliveryError("PROFILE_INCOMPLETE", "An expanded Direct Mode Profile tag exceeds 255 characters. Shorten the template.",
+                                    external_id=ext_id) from None
             if tag := overrides.pop("tags", ""):
                 custom_tags.append(tag)
             tags = list(dict.fromkeys([*tags, *custom_tags]))
@@ -372,15 +441,20 @@ class Firefly:
         except requests.RequestException as exc:
             # The write might already have reached Firefly. Caller must re-check by external_id.
             FIREFLY_LOG.warning("Firefly write failed (%s). The write outcome is uncertain.", type(exc).__name__)
-            raise SyncError("Firefly write outcome uncertain; inspect/reconcile before retry") from exc
+            raise DeliveryError("Firefly write outcome uncertain; inspect/reconcile before retry",
+                                f"Firefly write failed ({type(exc).__name__}). The transaction may already exist in Firefly.",
+                                external_id=ext_id) from exc
         if not response.ok:
             FIREFLY_LOG.warning("Firefly write returned HTTP %d.", response.status_code)
-            raise SyncError(f"Firefly rejected a transaction with HTTP {response.status_code}")
+            raise DeliveryError(f"Firefly rejected a transaction with HTTP {response.status_code}",
+                                firefly_write_diagnostic(response), external_id=ext_id)
         try:
             return firefly_group_id(response.json()["data"]["id"])
         except (KeyError, ValueError, TypeError) as exc:
             FIREFLY_LOG.warning("Firefly write returned an unreadable or incomplete response. The write outcome is uncertain.")
-            raise SyncError("Firefly write response could not be verified") from exc
+            raise DeliveryError("Firefly write response could not be verified",
+                                "Firefly returned an unreadable write response. The transaction may already exist in Firefly.",
+                                external_id=ext_id) from exc
 
 
 def firefly_group_id(value) -> str:
@@ -536,8 +610,9 @@ def render_csv(rows: list[dict[str, Any]], account: dict[str, Any], config: dict
 
 def log_export_error(output, stage, error):
     error_name = errno.errorcode.get(error.errno, type(error).__name__)
-    EXPORT_LOG.error("%s failed while %s (%s). Check the configured export directory, volume permissions and disk space.",
-                     output, stage, error_name)
+    message = f"{output} failed while {stage} ({error_name}). Check the configured export directory, volume permissions and disk space."
+    EXPORT_LOG.error("%s", message)
+    return message
 
 
 def importer_profile_for_account(profile, account):
@@ -626,9 +701,10 @@ class CsvExporter:
         try:
             profile = importer_profile_for_account(self.profiles[profile_name], account)
             csv_bytes = render_importer_csv(rows, account, profile)
-        except (SyncError, ValueError):
-            EXPORT_LOG.error("CSV export could not format the batch. Check the profile’s encoding, date format and columns.")
-            raise
+        except (SyncError, ValueError) as exc:
+            message = "CSV export could not format the batch. Check the profile’s encoding, date format and columns."
+            EXPORT_LOG.error("%s", message)
+            raise DeliveryError(message) from exc
         if self.reserve_output:
             output_path = self.reserve_output()
             destination = output_path.parent
@@ -662,8 +738,8 @@ class CsvExporter:
             stage = "publishing the CSV"
             os.replace(temporary_csv, output_path)
         except OSError as exc:
-            log_export_error("CSV export", stage, exc)
-            raise SyncError(f"Could not write CSV output for bank {bank_key!r}") from exc
+            diagnostic = log_export_error("CSV export", stage, exc)
+            raise DeliveryError(f"Could not write CSV output for bank {bank_key!r}", diagnostic) from exc
         finally:
             for temporary in (temporary_config, temporary_csv):
                 with suppress(OSError):
@@ -709,7 +785,7 @@ class BalanceHistoryExporter:
                     account_dir.mkdir(parents=True, exist_ok=True)
                     output_path = account_dir / "balance-history.txt"
                     if output_path.is_symlink():
-                        raise SyncError("Balance history requires a regular file in the account directory.")
+                        raise DeliveryError("Balance history requires a regular file in the account directory.")
                 needs_header = not output_path.exists() or output_path.stat().st_size == 0
                 if not needs_header and batch_hash is not None:
                     with output_path.open(newline="", encoding="utf-8") as handle:
@@ -736,8 +812,8 @@ class BalanceHistoryExporter:
                         *([batch_hash] if batch_hash is not None else []),
                     ])
         except OSError as exc:
-            log_export_error("Balance history export", stage, exc)
-            raise SyncError(f"Could not write balance history for bank {bank_key!r}") from exc
+            diagnostic = log_export_error("Balance history export", stage, exc)
+            raise DeliveryError(f"Could not write balance history for bank {bank_key!r}", diagnostic) from exc
         LOG.info("Updated balance history for %d accounts in bank %s", len(accounts), bank_key)
 
 
@@ -785,7 +861,8 @@ def process_item(item: dict[str, Any], store: Store, session: requests.Session,
         if a_id not in accounts:
             raise SyncError("Plaid returned a posted transaction from an unmapped account; cursor not advanced")
         if tx.get("unofficial_currency_code"):
-            raise SyncError("Unofficial currency requires an explicit conversion rule")
+            raise DeliveryError("Unofficial currency requires an explicit conversion rule",
+                                external_id=external_id(item_key, tx["transaction_id"]))
         ext_id = external_id(item_key, tx["transaction_id"])
         fp = fingerprint(tx)
         known = store.seen(ext_id)

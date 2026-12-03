@@ -15,7 +15,7 @@ import requests
 
 from direct_profiles import DIRECT_SOURCE_ERRORS
 from export_format import DEFAULT_FILENAME, account_folder, csv_import_tag, export_filename, firefly_tags, template_values
-from plaid_firefly import BalanceHistoryExporter, CsvExporter, DirectSourceError, Firefly, Store, SyncError, external_id, process_item
+from plaid_firefly import BalanceHistoryExporter, CsvExporter, DeliveryError, DirectSourceError, Firefly, Store, SyncError, external_id, process_item
 from service_api import HOSTS, PlaidClient, PlaidFailure, account_metadata
 from service_store import Database, JobCancelled, setting, sqlite_error_detail
 
@@ -199,6 +199,8 @@ class Worker:
                     ("needs_reauthorization" if error.code in {"ITEM_LOGIN_REQUIRED", "ACCESS_NOT_GRANTED"} else error.code, job["bank_key"]))
         except SyncError as error:
             # Only fixed local messages are persisted. Never include remote bodies.
+            if isinstance(error, DeliveryError):
+                report(error.diagnostic)
             message = str(error)
             error_code = message if message in CONFIGURATION_ERRORS | {"ENVIRONMENT_MISMATCH", "CONNECTION_DISABLED"} else "DELIVERY_FAILED"
             retryable = error_code == "DELIVERY_FAILED"
@@ -206,9 +208,15 @@ class Worker:
             if delivery_status == "failed" and status == "awaiting_configuration":
                 delivery_status = status
         except sqlite3.Error as error:
-            LOG.error("Job %d failed while accessing state. %s", job["id"], sqlite_error_detail(error))
+            detail = sqlite_error_detail(error)
+            LOG.error("Job %d failed while accessing state. %s", job["id"], detail)
+            report(detail)
             error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
-        except Exception:
+        except Exception as error:
+            phase = "delivery" if delivery_status == "failed" else "sync"
+            detail = f"Unexpected local error during {phase} ({type(error).__name__})."
+            LOG.error("Run %d: %s", run_id, detail)
+            report(detail)
             error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
         finally:
             stop.set()
@@ -240,11 +248,13 @@ class Worker:
         try:
             destination = Path(connection["config"].get("destination") or self.root / connection["key"]).resolve()
         except (OSError, RuntimeError, ValueError):
-            LOG.error("Run %d could not resolve the export directory. Check the configured path and mounted volume.", run_id)
+            detail = "Could not resolve the export directory. Check the configured path and mounted volume."
+            LOG.error("Run %d: %s", run_id, detail)
+            self.record_progress(run_id, detail)
             raise
         if not destination.is_relative_to(self.root) or destination == self.root:
             LOG.error("Run %d cannot export to the configured directory. Choose a subdirectory of EXPORT_ROOT.", run_id)
-            raise SyncError("PROFILE_INCOMPLETE")
+            raise DeliveryError("PROFILE_INCOMPLETE", "Choose an export directory beneath EXPORT_ROOT.")
         return destination
 
     def reserve_export(self, batch_id, account_id, destination, filename, batch_hash):
@@ -274,7 +284,7 @@ class Worker:
     def checked_export_path(self, path):
         if path.parent.is_symlink() or not path.parent.resolve().is_relative_to(self.root):
             LOG.error("Account export directory must be a real directory inside EXPORT_ROOT.")
-            raise SyncError("PROFILE_INCOMPLETE")
+            raise DeliveryError("PROFILE_INCOMPLETE", "The account export directory must be a real directory inside EXPORT_ROOT.")
         return path
 
     def deliver(self, connection, profile, batch, run_id, guard):
@@ -302,6 +312,7 @@ class Worker:
             self.record_progress(run_id, f"Processing account {index} of {len(ids)} in this batch.")
             account_status, error, output = "no_updates", "", ""
             review_external_id = None
+            diagnostic = None
             mapping = mappings.get(account_id, {})
             values = template_values(connection, account_id, mapping, batch, cursor)
             artifact = artifacts.get(account_id)
@@ -320,6 +331,7 @@ class Worker:
                     account_status = "ignored"
                 elif account_id not in mappings:
                     account_status, incomplete = "awaiting_mapping", True
+                    diagnostic = "Map this account to Firefly or mark it ignored."
                 elif mode == "importer" and not dry_run and artifact and artifact["delivered"] is not None:
                     output = artifact["output_path"]
                     counts["delivered"] = artifact["delivered"]
@@ -358,17 +370,17 @@ class Worker:
                                 raise ValueError()
                         except (SyncError, ValueError):
                             LOG.warning("Run %d cannot export CSV. Check the importer profile, filename and CSV import tag.", run_id)
-                            raise SyncError("PROFILE_INCOMPLETE") from None
+                            raise DeliveryError("PROFILE_INCOMPLETE", "Check the assigned CSV importer profile, filename and CSV import tag.") from None
                     elif not profile.get("firefly_url") or not profile.get("firefly_token"):
                         LOG.warning("Run %d cannot deliver to Firefly. Save the Firefly URL and API token in the profile.", run_id)
-                        raise SyncError("PROFILE_INCOMPLETE")
+                        raise DeliveryError("PROFILE_INCOMPLETE", "Save the Firefly URL and API token in the profile.")
                     tags = []
                     if mode == "direct":
                         try:
                             tags = firefly_tags(connection["config"].get("firefly_tag_templates", []), values)
                         except ValueError:
                             LOG.warning("Run %d cannot render the Firefly tags. Check the configured templates.", run_id)
-                            raise SyncError("PROFILE_INCOMPLETE") from None
+                            raise DeliveryError("PROFILE_INCOMPLETE", "Check the bank’s Firefly tag templates and expanded tag length.") from None
                         values["ACCOUNT_NAME"] = (mapping.get("firefly_account_name")
                             or account_metadata_by_id.get(account_id, {}).get("name")
                             or aliases.get(account_id) or account_id)
@@ -399,9 +411,15 @@ class Worker:
                 failures |= error == "DELIVERY_FAILED"
                 if error in MISSING_DIRECT_FIELDS and not missing_direct_field:
                     missing_direct_field = error
-                if isinstance(exc, DirectSourceError):
+                if isinstance(exc, (DirectSourceError, DeliveryError)):
                     review_external_id = exc.external_id
+                if isinstance(exc, DeliveryError):
+                    diagnostic = exc.diagnostic
+                elif isinstance(exc, DirectSourceError):
+                    field = "description" if error == DIRECT_SOURCE_ERRORS["description"] else "transaction date"
+                    diagnostic = f"None of the selected Plaid sources supplied a valid {field}. Review the Direct Mode Profile."
                 if error == "DELIVERY_FAILED":
+                    diagnostic = diagnostic or "Delivery stopped before this account finished. Check the worker logs for the matching run."
                     LOG.error("Run %d had a %s delivery failure for an account. See Account delivery results.",
                               run_id, "CSV" if mode == "importer" else "Firefly API")
                 # Direct API delivery may have committed some transactions before
@@ -411,8 +429,10 @@ class Worker:
                         (after_store.seen(tx_id) or (None, None))[1] in {"imported", "exported"}
                         for tx_id in transaction_ids)
             with self.db.connect() as conn:
-                conn.execute("""INSERT INTO account_runs(run_id,account_id,status,counts,error_code,output_path,review_external_id)
-                    VALUES (?,?,?,?,?,?,?)""", (run_id, account_id, account_status, json.dumps(counts), error, output, review_external_id))
+                conn.execute("""INSERT INTO account_runs(run_id,account_id,status,counts,error_code,output_path,review_external_id,diagnostic)
+                    VALUES (?,?,?,?,?,?,?,?)""", (run_id, account_id, account_status, json.dumps(counts), error, output, review_external_id, diagnostic))
+            if diagnostic:
+                self.record_progress(run_id, f"Account {index} of {len(ids)}: {diagnostic}")
             if not dry_run and account_id in account_metadata_by_id and not error and account_status != "awaiting_mapping":
                 guard()
                 self.checked_export_path(account_dir / "balance-history.txt")

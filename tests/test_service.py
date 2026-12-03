@@ -334,6 +334,10 @@ class ServiceTests(unittest.TestCase):
         snapshot = self.db.snapshot()
         self.assertEqual(snapshot["jobs"][0]["state"], "queued")
         self.assertEqual(snapshot["account_runs"][0]["status"], "failed")
+        detail = self.admin.get(f"/api/jobs/{snapshot['jobs'][0]['id']}", base_url=BASE).json
+        self.assertIn("publishing the Firefly configuration JSON (EACCES)", detail["account_results"][0]["diagnostic"])
+        self.assertTrue(any("EACCES" in event["message"] for event in detail["events"]))
+        self.assertNotIn("test failure detail", json.dumps(detail))
         self.assertEqual(snapshot["runs"][0]["sync_status"], "success")
         self.assertEqual(snapshot["runs"][0]["delivery_status"], "failed")
         triggered_at = snapshot["jobs"][0]["triggered_at"]
@@ -346,6 +350,10 @@ class ServiceTests(unittest.TestCase):
         snapshot = self.db.snapshot()
         self.assertEqual(snapshot["account_runs"][0]["triggered_at"], triggered_at)
         self.assertEqual(snapshot["runs"][0]["delivery_status"], "success")
+        latest = self.admin.get(f"/api/jobs/{detail['job']['id']}", base_url=BASE).json
+        previous = self.admin.get(f"/api/jobs/{detail['job']['id']}?run={detail['run']['id']}", base_url=BASE).json
+        self.assertIsNone(latest["account_results"][0]["diagnostic"])
+        self.assertEqual(previous["account_results"], detail["account_results"])
 
     def test_sync_failure_reports_delivery_not_run(self):
         self.setup_bank()
@@ -356,6 +364,34 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["runs"][0]["sync_status"], "failed")
         self.assertEqual(snapshot["runs"][0]["delivery_status"], "not_run")
         self.assertEqual(snapshot["account_runs"], [])
+
+    def test_job_detail_explains_firefly_rejection_without_response_values(self):
+        self.setup_bank()
+        self.post("/api/profiles", {"id": "person-one", "config": {"mode": "direct", "dry_run": False,
+            "firefly_url": "http://firefly.test", "firefly_token": "synthetic-token"}})
+        lookup, rejected = Mock(status_code=200), Mock(ok=False, status_code=422)
+        lookup.json.return_value = {"data": []}
+        rejected.json.return_value = {"message": "private-response-value", "errors": {
+            "transactions.0.destination_name": ["Could not find a valid destination account named private-response-value"],
+            "transactions.0.tags.0": ["private-tag"],
+            "transactions.0.private-key": ["private-key"],
+        }}
+        job_id = self.db.snapshot()["jobs"][0]["id"]
+        with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=rejected):
+            self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
+        response = self.admin.get(f"/api/jobs/{job_id}", base_url=BASE)
+        self.assertEqual(response.status_code, 200)
+        detail = response.json
+        self.assertEqual(detail["run"]["delivery_status"], "failed")
+        result = detail["account_results"][0]
+        self.assertEqual(result["review_external_id"], "plaid:bank-one:tx-1")
+        self.assertEqual(result["error_code"], "DELIVERY_FAILED")
+        self.assertIn("HTTP 422", result["diagnostic"])
+        self.assertIn("could not resolve the To account", result["diagnostic"])
+        self.assertIn("To account name, tags", result["diagnostic"])
+        self.assertTrue(any("HTTP 422" in entry["message"] for entry in detail["events"]))
+        for secret in ("private-response-value", "private-tag", "private-key", "synthetic-token"):
+            self.assertNotIn(secret, response.get_data(as_text=True))
 
     def test_dry_run_does_not_advance_or_deliver(self):
         self.setup_bank(dry_run=True)

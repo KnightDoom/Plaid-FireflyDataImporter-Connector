@@ -357,9 +357,11 @@ audit. Times are stored in UTC and displayed using browser local time.
 Open a section to see its details. The view reloads activity when you open it.
 Use **Refresh activity** to fetch the latest results while keeping your open
 sections and unsaved account mapping edits in place.
-The **Jobs** list scrolls within its section and shows running jobs first.
-Select a job number to see its worker milestones and outcome, including after
-it finishes. Use **Run attempt** to open an earlier attempt after a retry. While
+Each activity section scrolls independently when its results exceed the
+available space. The **Jobs** list shows running jobs first.
+Select a job number to see its worker log and per-account delivery results,
+including Firefly rejections and file export diagnostics from that attempt.
+Use **Run attempt** to open an earlier attempt after a retry. While
 a job is queued or running, the detail view refreshes every two seconds.
 Use **Cancel job** in the detail view to cancel queued work or request that
 the worker stop at its next checkpoint. A request already in flight may finish.

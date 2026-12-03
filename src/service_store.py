@@ -110,7 +110,8 @@ class Database:
                 CREATE TABLE IF NOT EXISTS account_runs (
                     id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
                     account_id TEXT NOT NULL, status TEXT NOT NULL, counts TEXT NOT NULL,
-                    error_code TEXT, output_path TEXT, review_external_id TEXT);
+                    error_code TEXT, output_path TEXT, review_external_id TEXT, diagnostic TEXT);
+                CREATE INDEX IF NOT EXISTS account_runs_by_run ON account_runs(run_id);
                 CREATE TABLE IF NOT EXISTS receipts (
                     digest TEXT PRIMARY KEY, received REAL NOT NULL, item_id TEXT,
                     webhook_type TEXT, webhook_code TEXT, outcome TEXT NOT NULL);
@@ -137,7 +138,7 @@ class Database:
                     db.execute(f"ALTER TABLE batches ADD COLUMN {column} {declaration}")
             for table, columns in (("jobs", {"triggered_at": "REAL", "cancel_requested": "REAL"}),
                                    ("runs", {"sync_status": "TEXT", "delivery_status": "TEXT", "attempt": "INTEGER"}),
-                                   ("account_runs", {"review_external_id": "TEXT"})):
+                                   ("account_runs", {"review_external_id": "TEXT", "diagnostic": "TEXT"})):
                 existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
                 for column, declaration in columns.items():
                     if column not in existing:
@@ -269,14 +270,20 @@ class Database:
                 if run is None:
                     return None
             events = []
+            account_results = []
             if run:
                 events = [dict(row) for row in db.execute("""SELECT at,message FROM run_events
                     WHERE run_id=? ORDER BY id""", (run["id"],))]
+                account_results = [dict(row) for row in db.execute("""SELECT account_id,status,counts,error_code,
+                    output_path,review_external_id,diagnostic FROM account_runs WHERE run_id=? ORDER BY id""", (run["id"],))]
+                for row in account_results:
+                    row["counts"] = json.loads(row["counts"])
         return {
             "job": dict(job),
             "run": dict(run) if run else None,
             "attempts": [{key: row[key] for key in ("id", "attempt", "status", "finished")} for row in runs],
             "events": events,
+            "account_results": account_results,
         }
 
     def snapshot(self):
