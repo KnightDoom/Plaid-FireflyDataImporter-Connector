@@ -58,6 +58,13 @@ window.addEventListener("scroll", positionHelp, true);
 window.addEventListener("resize", positionHelp);
 
 const escape = value => String(value == null ? "" : value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+let formFieldSequence = 0;
+function identifyFormFields(container, section) {
+  for (const field of container.querySelectorAll("input, select, textarea")) {
+    if (!field.id && !field.name) field.id = `${section}-field-${++formFieldSequence}`;
+  }
+}
 const errorHelp = {
   CONNECTION_DISABLED: "Sync is paused for this bank. Enable imports and save its mappings before retrying.",
   ENVIRONMENT_MISMATCH: "The bank connection and service use different Plaid environments. Check that the installation and connection are both Sandbox or both Production.",
@@ -361,6 +368,7 @@ function addImporterColumn(card, values) {
     <td><select data-column-field aria-label="Connector field">${importerFieldOptions(field)}</select></td>
     <td><input data-column-value aria-label="Constant value" value="${escape(values?.value ?? "")}" placeholder="Only for constant"></td>
     <td><button type="button" class="danger small" data-remove-column aria-description="Remove this column from the draft CSV layout.">Remove</button></td>`;
+  identifyFormFields(row, "csv-column");
   card.querySelector("tbody").append(row);
 }
 function importerMockName(card) {
@@ -468,6 +476,7 @@ function importerCard(card, name, profile = importerDefaults(), originalName = "
     <label>Or paste the Firefly Data Importer configuration JSON<textarea data-importer-config rows="4" spellcheck="false" placeholder='Paste the JSON exported by Firefly Data Importer'>${Object.keys(config).length ? escape(JSON.stringify(config, null, 2)) : ""}</textarea></label>
     <div class="button-row"><button type="button" class="secondary small" data-check-config aria-description="Compare the pasted Firefly JSON with the current CSV layout and format settings.">Check configuration</button><button type="button" class="secondary small" data-load-config aria-description="Validate the JSON, attach it to this draft and apply its date, delimiter and header settings.">Load configuration</button></div>
     <p class="help importer-result" data-config-result role="status"></p></details>`;
+  identifyFormFields(card, "importer-profile");
   columns.forEach(column => addImporterColumn(card, column));
 }
 function readImporterCsv(card) {
@@ -588,6 +597,7 @@ function addDirectSource(list, source = "") {
       <button type="button" class="secondary small" data-direct-down aria-label="Move ${escape(label)} source down">↓</button>
       <button type="button" class="secondary small" data-direct-remove aria-label="Remove ${escape(label)} source">Remove</button>
     </div>`;
+  identifyFormFields(row, "direct-source");
   list.append(row);
   updateDirectSourceRows(list);
   return row.querySelector("select");
@@ -621,6 +631,7 @@ function directProfileCard(name, profile = {}, saved = false) {
       placeholder="%ACCOUNT_ALIAS%-%TRANSACTION_DATE%&#10;batch-%BATCH_ID%">${escape((profile.tag_templates || []).join("\n"))}</textarea></label>
     <p class="help profile-tag-fields">Placeholders ${directTagFields.map(field => `<code>%${escape(field)}%</code>`).join(" ")}. DATE and TIME use the batch timestamp in UTC.</p>
     <button type="button" class="danger small" data-remove-direct>Remove direct mode profile</button>`;
+  identifyFormFields(card, "direct-profile");
   for (const list of card.querySelectorAll("[data-direct-sources]")) {
     const target = list.dataset.directSources;
     const value = fields[target], defaults = directRequiredSources[target] || [];
@@ -784,6 +795,7 @@ function renderBanks() {
               <select data-direct-profile aria-label="Direct mode profile"><option value="">Built-in mapping</option>${directNames.map(name => `<option ${name === mapping.direct_profile ? "selected" : ""} value="${escape(name)}">${escape(name)}</option>`).join("")}</select></label></td>
           <td><input type="checkbox" data-ignore ${ignored.includes(a.account_id) ? "checked" : ""} aria-label="Ignore this account"></td></tr>`;
       }).join("")}</tbody></table></div><div class="toolbar" data-actions></div>`;
+    identifyFormFields(section, "bank-settings");
     const toolbar = section.querySelector("[data-actions]");
     function button(label, help, fn, danger = false) {
       const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.className = danger ? "danger" : "secondary";

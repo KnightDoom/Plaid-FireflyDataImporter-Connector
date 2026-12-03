@@ -110,6 +110,7 @@ def main():
                 page.get_by_role("button", name="Load profiles JSON").click()
                 expect(page.locator(".importer-card [data-importer-name]")).to_have_value("standard")
                 expect(page.locator(".importer-card [data-importer-column]")).to_have_count(5)
+                expect(page.locator(".importer-card").locator(":is(input, select, textarea):not([id]):not([name])")).to_have_count(0)
                 upgraded = json.loads(page.locator(".importer-card [data-importer-config]").input_value())
                 assert upgraded["roles"] == ["date_transaction", "amount", "external-id", "account-id", "_ignore"]
                 page.get_by_role("button", name="Check profiles JSON").click()
@@ -550,6 +551,11 @@ def main():
                 bank.get_by_role("button", name="Save mappings").click()
                 expect(page.locator("#status")).to_contain_text("Mappings saved")
                 expect(bank.get_by_label("Direct mode profile", exact=True)).to_have_value("savings-direct")
+                expect(page.locator(":is(input, select, textarea):not([id]):not([name])")).to_have_count(0)
+                assert page.evaluate("""() => {
+                    const ids = [...document.querySelectorAll("[id]")].map(element => element.id);
+                    return new Set(ids).size === ids.length;
+                }""")
                 saved_direct = database.profile("person-two")["config"]["direct_profiles"]["savings-direct"]
                 assert saved_direct == {"version": 2, "fields": {"description": ["name", "original_description"],
                                         "date": ["authorized_date", "date"], "counterparty": "omit",

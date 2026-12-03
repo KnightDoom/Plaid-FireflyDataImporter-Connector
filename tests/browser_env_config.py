@@ -17,6 +17,11 @@ with sync_playwright() as playwright:
     page = browser.new_page()
     page.goto(PAGE)
     assert page.locator(".bank-card").count() == 1
+    assert page.locator(":is(input, select, textarea):not([id]):not([name])").count() == 0
+    assert page.evaluate("""() => {
+        const ids = [...document.querySelectorAll("[id]")].map(element => element.id);
+        return new Set(ids).size === ids.length;
+    }""")
     page.locator('[data-runtime="PLAID_CLIENT_ID"]').fill("synthetic-client")
     page.locator('[data-runtime="PLAID_WEBHOOK_URL"]').fill("https://hooks.example.test/webhooks/plaid")
     page.locator('[data-runtime="ADMIN_ORIGIN"]').fill("https://private.example.test")

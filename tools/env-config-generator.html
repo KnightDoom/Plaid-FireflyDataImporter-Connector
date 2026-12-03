@@ -915,6 +915,13 @@
         })[character]);
       }
 
+      let formFieldSequence = 0;
+      function identifyFormFields(container, section) {
+        for (const field of container.querySelectorAll("input, select, textarea")) {
+          if (!field.id && !field.name) field.id = `${section}-field-${++formFieldSequence}`;
+        }
+      }
+
       function addBank(values = {}) {
         const card = document.createElement("article");
         card.className = "card bank-card";
@@ -940,6 +947,7 @@
             </table>
           </div>
           <button type="button" class="secondary small add-account" style="margin-top: 12px;">Add account</button>`;
+        identifyFormFields(card, "bank-settings");
         bankList.appendChild(card);
         if (values.plaidAccounts) plaidAccountsByBank.set(card, values.plaidAccounts);
         (values.accounts || [{}]).forEach((account) => addAccount(card, account));
@@ -960,6 +968,7 @@
         renderPlaidAccountOptions(bankCard, row, values.id ? String(values.id) : "");
         renderFireflyAccountOptions(row, values.fireflyId ? String(values.fireflyId) : "");
         row.querySelector("[data-profile-select]").dataset.pendingProfile = values.profile || "";
+        identifyFormFields(row, "account-settings");
         bankCard.querySelector("tbody").appendChild(row);
         refreshProfileOptions();
       }
@@ -1028,6 +1037,7 @@
             <strong>Next step:</strong> Download the mock CSV, give it to Firefly Data Importer to render the profile, then paste the exported profile JSON below.
           </div>
           <label><span>Exported Data Importer JSON</span><textarea data-importer-config class="profile-config" spellcheck="false" placeholder='Paste the exported importer configuration JSON here, for example: {"importer":"bank"}'>${escapeHtml(values.importerConfig)}</textarea></label></details>`;
+        identifyFormFields(card, "importer-profile");
         profileList.appendChild(card);
         card.dataset.csvExtras = JSON.stringify(values.csvExtras || {});
         card.dataset.profileExtras = JSON.stringify(values.profileExtras || {});
@@ -1048,6 +1058,7 @@
           <td><button type="button" class="danger small remove-column">Remove</button></td>`;
         row.dataset.autoHeader = !hasHeader || values.header === columnHeaderForField(field) ? "true" : "false";
         row.querySelector("[data-column-field]").dataset.previousField = field;
+        identifyFormFields(row, "csv-column");
         profileCard.querySelector("tbody").appendChild(row);
       }
 
@@ -1645,6 +1656,7 @@
       window.addEventListener("error", (event) => addLog("ERROR", event.message || "Unhandled browser error.", event.error));
       window.addEventListener("unhandledrejection", (event) => addLog("ERROR", "Unhandled promise rejection.", event.reason));
 
+      identifyFormFields(document, "environment");
       addBank({ key: "bank-one", destination: "/exports/bank-one", accounts: [{ profile: "bank-one-chequing" }] });
       addProfile({ name: "bank-one-chequing" });
       addLog("INFO", "Generator loaded.");
