@@ -124,6 +124,7 @@ For an upgrade, stop the old scheduled worker before migration and leave it
 disabled afterwards. Do not run legacy sync and service workers simultaneously
 against the same database. Back up existing SQLite and export files first.
 
+
 ### SQLite database layout
 
 `STATE_DB` selects the live database path. The dashboard download is named
@@ -169,6 +170,9 @@ sqlite3 -readonly connector.sqlite '.schema'
 The snapshot is readable as SQLite without the connector key. The matching key
 is needed to decrypt protected fields and restore the snapshot. Output paths in
 the database reference files on the export volume, which is backed up separately.
+
+
+
 Set `CONFIG_VOLUME_NAME` and `EXPORT_VOLUME_NAME` to the **actual existing volume
 names**, using `docker volume ls`; legacy Compose usually prefixes names with
 its project name. Different defaults will create new volumes and appear empty.
@@ -481,11 +485,10 @@ docker compose run --rm --no-deps worker backup --output /config/backups/state-Y
 ```
 
 The dashboard also offers **Download SQLite snapshot**. These snapshots use the
-SQLite backup API, including committed WAL state. Copy the file to protected
-backup storage and protect its encryption key separately. Do not copy a running
-`.sqlite` file alone and assume WAL is included.
-
-The SQLite snapshot and the snapshot inside a full recovery bundle keep the
+SQLite backup API, including committed WAL state, and remove login/OIDC sessions.
+Copy the file to protected backup storage and protect its encryption key
+separately. Do not copy a running `.sqlite` file alone and assume WAL is included.
+he SQLite snapshot and the snapshot inside a full recovery bundle keep the
 `auth_sessions`, `oidc_states` and `login_limits` tables but empty their rows.
 Downloading a backup leaves current dashboard sessions active. After restoring
 it, the dashboard requires a fresh sign-in because the old browser cookie has
