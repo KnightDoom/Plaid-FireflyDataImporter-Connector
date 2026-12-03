@@ -77,7 +77,15 @@ class Worker:
             run_id = conn.execute("INSERT INTO runs(job_id,bank_key,trigger,started,status) VALUES (?,?,?,?,'running')", (job["id"], job["bank_key"], job["trigger"], time.time())).lastrowid
         LOG.info("Started job %d (run %d).", job["id"], run_id)
         error_code, request_id, retryable, status = "", "", False, "success"
+        sync_status = delivery_status = "not_run"
         retry_scheduled = False
+
+        def deliver_batch(batch):
+            nonlocal delivery_status
+            delivery_status = "failed"
+            self.deliver(connection, profile, batch, run_id, guard)
+            delivery_status = "dry_run" if profile.get("dry_run", True) else "success"
+
         try:
             connection = self.db.connection(job["bank_key"])
             if not connection["enabled"] or connection["status"] == "disconnected":
@@ -88,6 +96,7 @@ class Worker:
             replay = job["trigger"].startswith("replay_from_")
             if replay and profile.get("dry_run", True):
                 raise SyncError("PROFILE_INCOMPLETE")
+            sync_status = "failed"
             item = self.client.call("/item/get", {"access_token": connection["access_token"]})["item"]
             if connection["item_id"].startswith("unresolved:"):
                 with self.db.connect() as conn:
@@ -103,10 +112,11 @@ class Worker:
                     "consent_expires_" + str(item["consent_expiration_time"]) if item.get("consent_expiration_time") else "linked", connection["key"]))
             with self.db.connect() as conn:
                 pending = conn.execute("SELECT * FROM batches WHERE bank_key=? AND state='pending' ORDER BY id", (connection["key"],)).fetchall()
+            sync_status = "not_run"
             # Drain previously staged changes before fetching more. A partial failure
             # resumes the same batch; a new webhook's changes are fetched afterwards.
             for batch in pending:
-                self.deliver(connection, profile, dict(batch), run_id, guard)
+                deliver_batch(dict(batch))
             if not profile.get("dry_run", True):
                 replay_staged = False
                 if replay:
@@ -114,20 +124,28 @@ class Worker:
                     with self.db.connect() as conn:
                         replay_staged = conn.execute("SELECT 1 FROM batches WHERE bank_key=? AND replay_job_id=?", (connection["key"], job["id"])).fetchone() is not None
                 if not replay_staged:
+                    sync_status = "failed"
                     batch = self.stage(connection, guard, replay_job_id=job["id"] if replay else None,
                                        replay_start=job["trigger"].removeprefix("replay_from_") if replay else None)
-                    self.deliver(connection, profile, batch, run_id, guard)
+                    sync_status = "success"
+                    deliver_batch(batch)
+                else:
+                    sync_status = "already_staged"
                 if replay and profile.get("mode") == "direct":
                     # Catch up from the saved cursor so changes outside the replay
                     # date range and removal events still go through normal sync.
+                    sync_status = "failed"
                     batch = self.stage(connection, guard)
-                    self.deliver(connection, profile, batch, run_id, guard)
+                    sync_status = "success"
+                    deliver_batch(batch)
             else:
                 # Dry run must not advance the authoritative cursor or hide history.
                 with self.db.connect() as conn:
                     row = conn.execute("SELECT cursor FROM cursors WHERE item_key=?", (connection["key"],)).fetchone()
+                sync_status = "failed"
                 updates = self.client.fetch(connection["access_token"], row[0] if row else None)
-                self.deliver(connection, profile, {"id": None, "created": time.time(), "payload": self.db.encrypt(updates)}, run_id, guard)
+                sync_status = "success"
+                deliver_batch({"id": None, "created": time.time(), "payload": self.db.encrypt(updates)})
                 status = "dry_run"
         except PlaidFailure as error:
             error_code, request_id, retryable = error.code, error.request_id, error.retryable
@@ -141,6 +159,8 @@ class Worker:
             error_code = message if message in {"MAPPING_REQUIRED", "ENVIRONMENT_MISMATCH", "CONNECTION_DISABLED", "PROFILE_INCOMPLETE"} else "DELIVERY_FAILED"
             retryable = error_code == "DELIVERY_FAILED"
             status = "awaiting_configuration" if error_code in {"MAPPING_REQUIRED", "PROFILE_INCOMPLETE"} else "failed"
+            if delivery_status == "failed" and status == "awaiting_configuration":
+                delivery_status = status
         except sqlite3.Error as error:
             LOG.error("Job %d failed while accessing state. %s", job["id"], sqlite_error_detail(error))
             error_code, retryable, status = "LOCAL_PROCESSING_ERROR", True, "failed"
@@ -150,7 +170,8 @@ class Worker:
             stop.set()
             thread.join(timeout=2)
             with self.db.connect(True) as conn:
-                conn.execute("UPDATE runs SET finished=?,status=?,error_code=?,request_id=? WHERE id=?", (time.time(), status, error_code, request_id, run_id))
+                conn.execute("""UPDATE runs SET finished=?,status=?,error_code=?,request_id=?,sync_status=?,delivery_status=?
+                    WHERE id=?""", (time.time(), status, error_code, request_id, sync_status, delivery_status, run_id))
                 active = conn.execute("SELECT again FROM jobs WHERE id=? AND state='running' AND lease_token=?", (job["id"], job["lease_token"])).fetchone()
                 if active:
                     if retryable and job["attempts"] < 8:

@@ -57,7 +57,7 @@
       </section>
       <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save the profile’s Firefly URL and API token to load asset accounts. You can also enter Firefly account IDs manually.</p><button id="load-firefly-accounts" type="button" class="secondary" aria-description="Load asset accounts using the profile’s saved Firefly URL and token.">Load Firefly accounts</button><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
     </section>
-    <section id="view-history" hidden>
+    <section id="view-history" tabindex="-1" aria-label="Activity &amp; results" hidden>
       <div class="toolbar"><button id="refresh-activity" type="button" class="secondary" aria-description="Reload jobs, runs, delivery results, webhook receipts and the rest of the activity history.">Refresh activity</button></div>
       <details class="panel activity-panel"><summary>Debug log &amp; state export</summary>
         <p class="help">Export recent browser actions and a summary of the current editor and service state. Credentials, account identifiers, balances and pasted configuration are excluded.</p>
@@ -66,8 +66,8 @@
         <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
       </details>
       <details class="panel activity-panel" open><summary>Jobs</summary><button id="recover" class="secondary" aria-description="Queue a catch-up pull for every enabled bank in this service’s Plaid environment.">Queue recovery sync for all enabled banks</button><p class="help">Use after receiver downtime to retrieve current updates once. Normal updates are webhook-driven.</p><div id="jobs" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Pull runs</summary><p>Item-level fetch status. Account delivery can partially succeed; inspect the account results below. Times are shown in your browser’s timezone.</p><div id="runs" class="scroll"></div></details>
-      <details class="panel activity-panel"><summary>Account delivery results</summary><p>CSV output is exported / awaiting importer confirmation. File creation does not prove that Data Importer completed an import.</p><div id="account-runs" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Pull runs</summary><p>Data sync and delivery are tracked separately. For partial delivery, check the account results below.</p><div id="runs" class="scroll"></div></details>
+      <details class="panel activity-panel"><summary>Account delivery results</summary><p>Trigger times use your browser’s timezone. CSV exports await confirmation from Data Importer.</p><div id="account-runs" class="scroll"></div></details>
       <details class="panel activity-panel"><summary>Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll"></div></details>
       <details class="panel activity-panel"><summary>Link sessions</summary><div id="sessions" class="scroll"></div></details>
       <details class="panel activity-panel"><summary>Verified webhook receipts</summary><div id="receipts" class="scroll"></div></details>
@@ -100,7 +100,11 @@ docker compose up -d admin webhook worker</pre></details>
   </div>
 </main>
 <aside id="run-notice" class="run-notice" aria-label="Run notification" hidden>
-  <div aria-hidden="true"><strong>Run queued</strong><p id="run-notice-text"></p></div>
+  <div class="run-notice-content">
+    <p id="run-notice-text"></p>
+    <div id="run-notice-results" role="status"></div>
+    <a href="#view-history">Open Activity &amp; results</a>
+  </div>
   <button id="dismiss-run-notice" type="button" class="secondary" aria-label="Dismiss run notification">×</button>
 </aside>
 <div id="hover-help" aria-hidden="true" hidden></div>

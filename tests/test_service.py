@@ -334,10 +334,28 @@ class ServiceTests(unittest.TestCase):
         snapshot = self.db.snapshot()
         self.assertEqual(snapshot["jobs"][0]["state"], "queued")
         self.assertEqual(snapshot["account_runs"][0]["status"], "failed")
+        self.assertEqual(snapshot["runs"][0]["sync_status"], "success")
+        self.assertEqual(snapshot["runs"][0]["delivery_status"], "failed")
+        triggered_at = snapshot["jobs"][0]["triggered_at"]
+        self.assertLess(triggered_at, snapshot["jobs"][0]["available"])
+        self.assertEqual(snapshot["account_runs"][0]["triggered_at"], triggered_at)
         with self.db.connect() as conn:
             conn.execute("UPDATE jobs SET available=0")
         worker.run_once()
         self.assertEqual(len(list((self.root / "exports").rglob("*.csv"))), 1)
+        snapshot = self.db.snapshot()
+        self.assertEqual(snapshot["account_runs"][0]["triggered_at"], triggered_at)
+        self.assertEqual(snapshot["runs"][0]["delivery_status"], "success")
+
+    def test_sync_failure_reports_delivery_not_run(self):
+        self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        with patch.object(self.plaid, "fetch", side_effect=PlaidFailure("ITEM_LOGIN_REQUIRED")):
+            worker.run_once()
+        snapshot = self.db.snapshot()
+        self.assertEqual(snapshot["runs"][0]["sync_status"], "failed")
+        self.assertEqual(snapshot["runs"][0]["delivery_status"], "not_run")
+        self.assertEqual(snapshot["account_runs"], [])
 
     def test_dry_run_does_not_advance_or_deliver(self):
         self.setup_bank(dry_run=True)

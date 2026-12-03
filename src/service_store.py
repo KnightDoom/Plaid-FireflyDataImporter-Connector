@@ -79,7 +79,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS jobs (
                     id INTEGER PRIMARY KEY, bank_key TEXT NOT NULL REFERENCES connections(key),
                     trigger TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
-                    attempts INTEGER NOT NULL DEFAULT 0, available REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, available REAL NOT NULL, triggered_at REAL,
                     lease_until REAL, lease_token TEXT, again INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT);
                 CREATE UNIQUE INDEX IF NOT EXISTS active_job ON jobs(bank_key)
@@ -96,7 +96,8 @@ class Database:
                 CREATE TABLE IF NOT EXISTS runs (
                     id INTEGER PRIMARY KEY, job_id INTEGER, bank_key TEXT NOT NULL,
                     trigger TEXT NOT NULL, started REAL NOT NULL, finished REAL,
-                    status TEXT NOT NULL, error_code TEXT, request_id TEXT);
+                    status TEXT NOT NULL, error_code TEXT, request_id TEXT,
+                    sync_status TEXT, delivery_status TEXT);
                 CREATE TABLE IF NOT EXISTS account_runs (
                     id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
                     account_id TEXT NOT NULL, status TEXT NOT NULL, counts TEXT NOT NULL,
@@ -125,6 +126,12 @@ class Database:
             for column, declaration in (("replay_job_id", "INTEGER"), ("replay_start", "TEXT")):
                 if column not in batch_columns:
                     db.execute(f"ALTER TABLE batches ADD COLUMN {column} {declaration}")
+            for table, columns in (("jobs", {"triggered_at": "REAL"}),
+                                   ("runs", {"sync_status": "TEXT", "delivery_status": "TEXT"})):
+                existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+                for column, declaration in columns.items():
+                    if column not in existing:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
             check = db.execute("SELECT value FROM service_meta WHERE key='key_check'").fetchone()
             if check:
                 if self.decrypt(check[0]) != {"valid": True}:
@@ -195,7 +202,9 @@ class Database:
             if active["state"] == "running" or active["trigger"].startswith("replay_from_"):
                 db.execute("UPDATE jobs SET again=1 WHERE id=?", (active["id"],))
             return active["id"]
-        return db.execute("INSERT INTO jobs(bank_key,trigger,available) VALUES (?,?,?)", (bank_key, trigger, time.time())).lastrowid
+        now = time.time()
+        return db.execute("INSERT INTO jobs(bank_key,trigger,available,triggered_at) VALUES (?,?,?,?)",
+                          (bank_key, trigger, now, now)).lastrowid
 
     def claim(self):
         now = time.time()
@@ -218,14 +227,21 @@ class Database:
 
     def snapshot(self):
         with self.connect() as db:
+            db.execute("BEGIN")
             profiles = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY id")]
             connections = [dict(row) for row in db.execute("SELECT * FROM connections ORDER BY profile,key")]
             hashes = {row["item_key"]: cursor_hash(row["cursor"]) for row in db.execute("SELECT item_key,cursor FROM cursors")}
             history = {}
-            for table in ("runs", "account_runs", "jobs", "link_sessions", "receipts", "audit"):
+            for table in ("runs", "jobs", "link_sessions", "receipts", "audit"):
                 columns = {"link_sessions": "id,profile,bank_key,mode,state,created,expires,link_session_id,error_code,completed"}.get(table, "*")
                 order = "received" if table == "receipts" else "created" if table == "link_sessions" else "id"
                 history[table] = [dict(row) for row in db.execute(f"SELECT {columns} FROM {table} ORDER BY {order} DESC LIMIT 200")]
+            history["account_runs"] = [dict(row) for row in db.execute("""
+                SELECT account_runs.*, jobs.triggered_at FROM account_runs
+                JOIN runs ON runs.id = account_runs.run_id
+                LEFT JOIN jobs ON jobs.id = runs.job_id
+                ORDER BY account_runs.id DESC LIMIT 200
+            """)]
         for row in profiles:
             row["config"] = self.decrypt(row["config"])
             row["has_firefly_token"] = bool(row["config"].pop("firefly_token", ""))

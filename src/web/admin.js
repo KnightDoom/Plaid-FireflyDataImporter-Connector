@@ -156,18 +156,60 @@ function status(text, error = false, code = "") {
   else output.textContent = text;
   output.classList.toggle("error", error);
 }
-let runNoticeTimer;
+const runOutcomeLabels = {
+  success: "Succeeded", failed: "Failed", awaiting_configuration: "Needs configuration",
+  not_run: "Not run", dry_run: "Dry run", already_staged: "Already staged"
+};
+const runOutcome = value => runOutcomeLabels[value] || "—";
+let runNoticeTimer, trackedJobs;
 function dismissRunNotice() {
   clearTimeout(runNoticeTimer);
+  trackedJobs = null;
   $("run-notice").hidden = true;
   $("run-notice-text").textContent = "";
+  $("run-notice-results").replaceChildren();
 }
-function queuedRunNotice(text) {
+function queuedRunNotice(text, jobIds) {
+  dismissRunNotice();
+  trackedJobs = jobIds;
   status(text);
-  clearTimeout(runNoticeTimer);
   $("run-notice-text").textContent = text;
   $("run-notice").hidden = false;
-  runNoticeTimer = setTimeout(dismissRunNotice, 10000);
+  pollRunNotice(jobIds);
+}
+async function pollRunNotice(jobIds) {
+  try {
+    if (!await refresh(false, {activityOnly:true, background:true}) || trackedJobs !== jobIds) return;
+    const runs = new Map();
+    for (const run of state.runs) if (!runs.has(run.job_id)) runs.set(run.job_id, run);
+    const jobs = new Map(state.jobs.map(job => [job.id, job]));
+    let pending = false;
+    const messages = jobIds.map(id => {
+      const job = jobs.get(id), run = runs.get(id);
+      const label = jobIds.length > 1 ? (job?.bank_key || "Job " + id) + " · " : "";
+      if (!job) return label + "Results unavailable";
+      const active = job.state === "running" || job.state === "queued";
+      pending ||= active;
+      if (job.state === "running") return label + "Running…";
+      if (job.state === "cancelled") return label + "Cancelled";
+      if (!run?.finished) return label + (active ? "Waiting for the worker…" : "Results unavailable");
+      const retry = active ? "Retry queued · " : "";
+      const exported = run.delivery_status === "success" && state.account_runs.some(
+        account => account.run_id === run.id && account.status === "exported_awaiting_importer");
+      const delivery = exported ? "CSV exported, awaiting importer" : runOutcome(run.delivery_status);
+      return label + retry + "Data sync: " + runOutcome(run.sync_status) + " · Delivery: " + delivery;
+    });
+    const results = $("run-notice-results");
+    if (messages.join("\n") !== Array.from(results.children, row => row.textContent).join("\n")) {
+      results.replaceChildren(...messages.map(message => {
+        const row = document.createElement("p"); row.textContent = message; return row;
+      }));
+    }
+    if (!pending) return;
+  } catch (_) {
+    if (trackedJobs !== jobIds) return;
+  }
+  runNoticeTimer = setTimeout(() => pollRunNotice(jobIds), 3000);
 }
 $("dismiss-run-notice").onclick = dismissRunNotice;
 async function api(path, data, download = false) {
@@ -193,7 +235,10 @@ function showLogin() {
   debugLog.length = 0; renderDebugLog();
   fireflyAccounts = null; clearImportReview(); $("debug-state").value = ""; $("debug-state-preview").hidden = true;
 }
-function activate() { $("workspace").hidden = false; $("login-panel").hidden = true; $("logout").hidden = false; }
+function activate() {
+  $("workspace").hidden = false; $("login-panel").hidden = true; $("logout").hidden = false;
+  if (location.hash === "#view-history") showView("history");
+}
 function restoreLink() {
   const saved = sessionStorage.getItem("connector-link");
   if (!saved) {
@@ -507,7 +552,7 @@ function editProfile(id) {
   $("profile-importers").value = JSON.stringify(importers, null, 2);
   advancedImporterEdited = false; renderImporterProfiles(importers);
 }
-async function refresh(resetEditor = false, {activityOnly = false} = {}) {
+async function refresh(resetEditor = false, {activityOnly = false, background = false} = {}) {
   const session = csrf;
   // Serialize state reads so an older response cannot replace a newer view.
   while (refreshing) {
@@ -519,6 +564,7 @@ async function refresh(resetEditor = false, {activityOnly = false} = {}) {
     const snapshot = await refreshing;
     if ($("workspace").hidden || csrf !== session) return;
     if (activityOnly && state) {
+      if (background && activityKeys.every(key => JSON.stringify(state[key]) === JSON.stringify(snapshot[key]))) return true;
       for (const key of activityKeys) state[key] = snapshot[key];
       renderHistory();
       return true;
@@ -596,7 +642,7 @@ function renderBanks() {
         : "This can recreate previously exported transactions. Review duplicate detection in Firefly Data Importer before processing the files.";
       if (!confirm(`Replay available transactions from ${start}?\n${warning}`)) return;
       const result = await api(path + "/action", {action:"replay",start_date:start});
-      queuedRunNotice(`Queued recovery replay as job ${result.job_id}. See Activity & results for progress.`);
+      queuedRunNotice(`Queued recovery replay as job ${result.job_id}.`, [result.job_id]);
     });
     button("Save mappings", "Save account assignments, ignored accounts and connection settings. An enabled bank queues a sync.", async () => {
       const accounts = {}, ignore_accounts = [], account_aliases = Object.create(null);
@@ -619,13 +665,18 @@ function renderBanks() {
       if (overrideCheckbox.checked && !cursor_hash_override) throw Error("Enter a cursor hash override or clear the checkbox.");
       const filename = section.querySelector("[data-filename-template]").value.trim();
       const destination = section.querySelector("[data-destination]").value.trim();
-      await api(path + "/configure", {accounts,ignore_accounts,account_aliases,cursor_hash_override,
+      const result = await api(path + "/configure", {accounts,ignore_accounts,account_aliases,cursor_hash_override,
         export_filename_template:filename === defaultCsvFilename ? "" : filename,
         firefly_tag_templates:section.querySelector("[data-tag-templates]").value.split(/\r?\n/).map(tag => tag.trim()).filter(Boolean),
         destination:destination === bank.default_export_directory ? "" : destination,enabled:section.querySelector("[data-enabled]").checked});
-      status("Mappings saved. Enabled connections have queued work; refresh Activity for results."); await refresh();
+      if (result.job_id) queuedRunNotice(`Mappings saved. Queued job ${result.job_id}.`, [result.job_id]);
+      else status("Mappings saved.");
+      await refresh();
     });
-    button("Sync now", "Queue a transaction pull for this bank. Live runs save the Plaid cursor when updates are staged. Dry runs preview changes.", async () => { const result = await api(path + "/action", {action:"sync"});queuedRunNotice("Queued job " + result.job_id + ". Activity will show pull and account delivery outcomes."); });
+    button("Sync now", "Queue a transaction pull for this bank. Live runs save the Plaid cursor when updates are staged. Dry runs preview changes.", async () => {
+      const result = await api(path + "/action", {action:"sync"});
+      queuedRunNotice(`Queued job ${result.job_id}.`, [result.job_id]);
+    });
     button("Refresh accounts", "Reload bank account details and cached balances. Use Sync now to pull transactions.", async () => { await api(path + "/action", {action:"accounts"});await refresh();status("Account metadata and cached balances refreshed."); });
     button("Live balance", "Request a fresh balance from Plaid. This call can be slow and is billed separately.", async () => {
       if (!confirm("Request a separately billed live balance refresh? This can take 30 seconds or more.")) return;
@@ -694,8 +745,10 @@ function restoreBankDrafts(drafts, renames) {
 }
 function renderHistory() {
   if ($("view-history").contains(helpTrigger)) hideHelp();
-  table("runs", ["Run", "Bank", "Trigger", "Started", "Finished", "Status", "Error / request ID"], state.runs.map(r => [r.id,r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,errorCell(r.error_code, r.request_id)]));
-  table("account-runs", ["Run", "Account", "Result", "Added / modified / removed", "Delivered / review", "Output / error"], state.account_runs.map(r => [r.run_id,r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, r.output_path)]));
+  table("runs", ["Run", "Bank", "Trigger", "Started", "Finished", "Status", "Data sync", "Delivery", "Error / request ID"],
+    state.runs.map(r => [r.id,r.bank_key,r.trigger,date(r.started),date(r.finished),r.status,runOutcome(r.sync_status),runOutcome(r.delivery_status),errorCell(r.error_code, r.request_id)]));
+  table("account-runs", ["Run", "Time triggered", "Account", "Result", "Added / modified / removed", "Delivered / review", "Output / error"],
+    state.account_runs.map(r => [r.run_id,date(r.triggered_at),r.account_id,r.status,`${r.counts.added} / ${r.counts.modified} / ${r.counts.removed}`,`${r.counts.delivered} / ${r.counts.review}`,errorCell(r.error_code, r.output_path)]));
   table("sessions", ["Bank / profile", "Action", "Started", "Result", "Session ID", "Error"], state.link_sessions.map(r => [r.bank_key + " / " + r.profile,r.mode,date(r.created),r.state,r.link_session_id,errorCell(r.error_code)]));
   table("jobs", ["Job", "Bank", "Trigger", "Status", "Attempts", "Available", "Error"], state.jobs.map(r => [r.id,r.bank_key,r.trigger,r.state,r.attempts,date(r.available),errorCell(r.last_error)]));
   table("receipts", ["Received", "Item", "Event", "Outcome"], state.receipts.map(r => [date(r.received),r.item_id,
@@ -880,8 +933,7 @@ $("retry-link").onclick = finishLink;
 $("recover").onclick = () => action($("recover"), async () => {
   if (!confirm("Queue one recovery sync for each enabled bank?")) return;
   const result = await api("/api/recover", {});
-  await refresh(false, {activityOnly:true});
-  if (result.queued) queuedRunNotice(`Queued recovery for ${result.queued} connection(s).`);
+  if (result.queued) queuedRunNotice(`Queued recovery for ${result.queued} connection(s).`, result.job_ids);
   else status("No enabled connections to queue.");
 });
 function clearImportReview() {
@@ -1002,10 +1054,28 @@ $("recovery-import-form").onsubmit=e=>{e.preventDefault();action(e.submitter,asy
   $("recovery-input").value="";$("recovery-import-password").value="";await refresh(true);
   status(`Imported ${result.profiles} profile(s) and ${result.connections} connection(s). Connections are paused until you review and enable them.`);
 });};
+function showView(view) {
+  for (const button of document.querySelectorAll("[data-view]")) {
+    const active = button.dataset.view === view;
+    $("view-" + button.dataset.view).hidden = !active;
+    button.classList.toggle("active", active);
+  }
+}
 for (const button of document.querySelectorAll("[data-view]")) button.onclick = () => {
-  for (const other of document.querySelectorAll("[data-view]")) {$("view-" + other.dataset.view).hidden = other !== button;other.classList.toggle("active",other === button);}
-  if (button.dataset.view === "history") refreshActivity();
+  const view = button.dataset.view;
+  const url = new URL(location.href);
+  url.hash = view === "history" ? "view-history" : "";
+  history.replaceState(null, "", url);
+  showView(view);
+  if (view === "history") refreshActivity();
 };
+window.addEventListener("hashchange", () => {
+  if (location.hash === "#view-history" && !$("workspace").hidden) {
+    showView("history");
+    $("view-history").focus();
+    refreshActivity();
+  } else if (!location.hash) showView("manage");
+});
 (async () => {
   try {
     const boot = await api("/api/bootstrap");csrf = boot.csrf;

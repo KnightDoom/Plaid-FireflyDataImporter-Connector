@@ -38,6 +38,9 @@
   font-size: .9rem;
 }
 .run-notice p{margin:3px 0 0;overflow-wrap:anywhere}
+.run-notice-content{min-width:0}
+#run-notice-results{max-height:30vh;overflow:auto}
+.run-notice a{display:inline-block;margin-top:6px;color:var(--accent)}
 .run-notice button{flex:none;margin-inline-start:auto;padding:4px 9px;font-size:1.2rem;line-height:1}
 .error-code {
   cursor: help;

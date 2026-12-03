@@ -417,12 +417,13 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
                 abort(409)
             conn.execute("UPDATE connections SET config=?,enabled=? WHERE key=?", (db.encrypt(config), int(bool(data.get("enabled", True))), key))
+            job = None
             if not data.get("enabled", True):
                 conn.execute("UPDATE jobs SET state='cancelled' WHERE bank_key=? AND state='queued'", (key,))
             else:
-                db.enqueue(key, "configuration", conn)
+                job = db.enqueue(key, "configuration", conn)
         db.audit("configure_accounts", key)
-        return jsonify(ok=True)
+        return jsonify(ok=True, job_id=job)
 
     @app.post("/api/connections/<key>/action")
     def connection_action(key):
@@ -593,10 +594,9 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def recover():
         with db.connect(True) as conn:
             keys = [r[0] for r in conn.execute("SELECT key FROM connections WHERE enabled=1 AND status!='disconnected' AND environment=?", (client.environment,))]
-            for key in keys:
-                db.enqueue(key, "manual_recovery", conn)
+            jobs = [db.enqueue(key, "manual_recovery", conn) for key in keys]
         db.audit("recovery_sync", str(len(keys)))
-        return jsonify(queued=len(keys))
+        return jsonify(queued=len(keys), job_ids=jobs)
 
     @app.post("/api/export")
     def export():

@@ -224,10 +224,15 @@ def main():
                 notice = page.locator("#run-notice")
                 expect(notice).to_be_visible()
                 expect(notice).to_contain_text("Queued job")
+                worker.run_once()
+                expect(notice).to_contain_text("Data sync: Succeeded", timeout=10000)
+                expect(notice).to_contain_text("Delivery: Succeeded")
+                notice.get_by_role("link", name="Open Activity & results").click()
+                expect(page).to_have_url(origin + "/#view-history")
+                expect(page.locator("#view-history")).to_be_visible()
                 page.get_by_role("button", name="Dismiss run notification").click()
                 expect(notice).to_be_hidden()
-                expect(page.locator("#status")).to_contain_text("Queued job")
-                worker.run_once()
+                page.get_by_role("button", name="Profiles & accounts", exact=True).click()
                 card.locator("[data-importer-name]").fill("renamed-standard")
                 page.locator("[data-currency]").fill("USD")
                 dialogs = []
@@ -260,6 +265,10 @@ def main():
                 expect(page.locator("#account-runs")).to_be_visible()
                 expect(page.locator("#runs")).to_be_hidden()
                 expect(page.locator("#account-runs")).to_contain_text("exported_awaiting_importer")
+                expect(page.locator("#account-runs").get_by_role("columnheader", name="Time triggered")).to_be_visible()
+                triggered_at = database.snapshot()["account_runs"][0]["triggered_at"]
+                trigger_time = page.evaluate("value => new Date(value * 1000).toLocaleString()", triggered_at)
+                expect(page.locator("#account-runs").get_by_role("cell", name=trigger_time, exact=True).first).to_be_visible()
                 assert len(list((root / "exports").rglob("*.csv"))) == 1
                 account_dir = root / "exports" / "bank-one" / "account_checking_Everyday"
                 assert (account_dir / "Everyday-browser-hash.csv").is_file()
