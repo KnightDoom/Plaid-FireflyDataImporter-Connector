@@ -1489,6 +1489,12 @@ $("copy-export").onclick = () => action($("copy-export"),async () => {if (!$("ex
 $("download-export").onclick = () => {if (!$("export-document").value) return;const url = URL.createObjectURL(new Blob([$("export-document").value],{type:"application/json"})),a = document.createElement("a");a.href = url;a.download = "plaid-link-export.json";a.click();setTimeout(() => URL.revokeObjectURL(url),1000);};
 $("clear-export").onclick = () => {$("export-document").value = "";$("export-password").value = "";};
 $("retention-form").onsubmit = e => {e.preventDefault();action(e.submitter,async () => {if (!confirm("Permanently prune old history? Active state and deduplication ledger will be retained.")) return;await api("/api/maintenance",{history_days:Number($("retention-days").value)});await refresh();status("History pruned; active data retained.");});};
+$("clear-transaction-history").onclick = event => action(event.currentTarget, async () => {
+  if (!confirm("Permanently clear saved transactions, failed payloads, and logs from past runs? Active work, bank connections, credentials, and sign-in sessions will be kept.")) return;
+  await api("/api/maintenance", {clear_history:true});
+  await refresh(false, {activityOnly:true});
+  status("Transaction history cleared. Active work and sync state were kept.");
+});
 function downloadBlob(blob, name) {const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 function downloadJson(value, name) {
   downloadBlob(new Blob([JSON.stringify(value, null, 2) + "\n"], {type:"application/json"}), name);

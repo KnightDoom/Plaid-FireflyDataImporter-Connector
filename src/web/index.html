@@ -163,7 +163,11 @@ docker compose up -d admin webhook worker</pre></details>
         <form id="export-form"><label>Format<select id="export-format"><option value="encrypted">Password-encrypted JSON</option><option value="plain">Plaintext JSON (sensitive)</option></select></label><label>Export password (12+ characters)<input id="export-password" type="password" autocomplete="new-password"></label><button aria-description="Prepare a portable export of the selected profile, including its bank access tokens.">Generate export</button></form>
         <label>Export JSON<textarea id="export-document" rows="8" readonly spellcheck="false"></textarea></label><div class="toolbar"><button id="copy-export" class="secondary" aria-description="Copy the generated profile export to the clipboard.">Copy export</button><button id="download-export" class="secondary" aria-description="Download the generated profile export as a JSON file.">Download export</button><button id="clear-export" class="secondary" aria-description="Clear the generated JSON and export password from the page.">Clear export</button></div>
       </div>
-      <div class="panel"><h2>History retention</h2><p>Prune old run/session/receipt history and delivered staging data. Active jobs, pending batches, cursors and import deduplication ledger are preserved. Export files are retained until you remove them through your storage policy.</p><form id="retention-form"><label>Keep history for days<input id="retention-days" type="number" min="7" max="3650" value="90"></label><button aria-description="Remove history older than the chosen age while keeping active jobs, cursors and the import ledger.">Prune history</button></form></div>
+      <div class="panel"><h2>History retention</h2>
+        <p>Prune old activity by age or clear all saved transaction snapshots and logs from past runs. Both actions keep active jobs, pending batches, sync cursors, the deduplication ledger, and export files.</p>
+        <form id="retention-form"><label>Keep history for days<input id="retention-days" type="number" min="7" max="3650" value="90"></label><button>Prune history</button></form>
+        <button id="clear-transaction-history" type="button" class="danger">Clear transaction history</button>
+      </div>
     </section>
   </div>
 </main>

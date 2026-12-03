@@ -90,6 +90,12 @@ class RecoveryTests(unittest.TestCase):
 
     def test_config_bundle_imports_profiles_firefly_and_plaid_secrets_paused(self):
         self.setup_bank()
+        bank_settings = {"account_aliases": {"checking": "Daily"},
+                         "cursor_hash_override": "fixed-hash",
+                         "export_filename_template": "%ACCOUNT_ALIAS%-%CURSOR_HASH%.csv",
+                         "firefly_tag_templates": ["%ACCOUNT_ALIAS%", "batch-%BATCH_ID%"]}
+        mapping = self.db.connection("bank-one")["config"]
+        self.assertEqual(self.post("/api/connections/bank-one/configure", {**mapping, **bank_settings}).status_code, 200)
         profile = self.db.profile("person-one")
         profile["config"]["firefly_token"] = "synthetic-firefly-secret"
         with self.db.connect() as conn:
@@ -100,6 +106,8 @@ class RecoveryTests(unittest.TestCase):
         result = import_bundle(target, bundle, "synthetic bundle password", "sandbox")
         self.assertEqual(result["profiles"], 1)
         self.assertFalse(target.connection("bank-one")["enabled"])
+        restored_config = target.connection("bank-one")["config"]
+        self.assertEqual({field: restored_config[field] for field in bank_settings}, bank_settings)
         self.assertEqual(target.profile("person-one")["config"]["firefly_token"], "synthetic-firefly-secret")
         self.assertEqual(target.plaid_credentials("sandbox")["secret"], "synthetic-api-secret")
         with self.assertRaises(sqlite3.IntegrityError):

@@ -586,6 +586,18 @@ def main():
                 post("/api/link/" + prepared["id"] + "/event", {"event":"EXIT"})
                 post("/api/link/" + prepared["id"] + "/finish", {}, expected=409)
                 post("/api/connections/second-bank/action", {"action":"disconnect"})
+                page.get_by_role("button", name="Import, export & maintenance", exact=True).click()
+                dismiss_notice = page.get_by_role("button", name="Dismiss run notification")
+                if dismiss_notice.is_visible():
+                    dismiss_notice.click()
+                clear_history = page.get_by_role("button", name="Clear transaction history", exact=True)
+                page.once("dialog", lambda dialog: dialog.dismiss())
+                clear_history.click()
+                assert database.snapshot()["runs"]
+                page.once("dialog", lambda dialog: dialog.accept())
+                clear_history.click()
+                expect(page.locator("#status")).to_contain_text("Transaction history cleared")
+                assert not database.snapshot()["runs"]
                 page.locator("#logout").click()
                 expect(page.locator("#login-panel")).to_be_visible()
                 assert page.locator("#banks").inner_text() == ""

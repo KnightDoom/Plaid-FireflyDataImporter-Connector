@@ -478,6 +478,53 @@ class ServiceTests(unittest.TestCase):
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM run_transactions").fetchone()[0], 0)
 
+    def test_clear_transaction_history_preserves_active_work_and_credentials(self):
+        self.setup_bank()
+        self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
+        history = self.db.snapshot()
+        old_run = history["runs"][0]["id"]
+        old_result = history["account_runs"][0]["id"]
+        old_job = history["jobs"][0]["id"]
+        self.db.enqueue("bank-one", "replay_from_2026-01-01")
+        active_job = self.db.claim()
+        with self.db.connect(True) as conn:
+            conn.execute("UPDATE account_runs SET failed_transaction=? WHERE id=?", (self.db.encrypt({"plaid": TX}), old_result))
+            conn.execute("INSERT INTO service_secrets VALUES (?,?)",
+                         ("plaid:sandbox", self.db.encrypt({"client_id": "test-id", "secret": "test-secret"})))
+            conn.execute("INSERT INTO oidc_states VALUES (?,?,?,?)",
+                         ("oidc-state", "test-binding", time.time() + 300, self.db.encrypt({"nonce": "test-nonce"})))
+            active_run = conn.execute("""INSERT INTO runs(job_id,bank_key,trigger,started,status,attempt)
+                VALUES (?,'bank-one','replay_from_2026-01-01',?,'running',?)""",
+                (active_job["id"], time.time(), active_job["attempts"])).lastrowid
+            updates = ([TX], [], [], "pending-cursor")
+            self.db.record_run_pull(conn, active_run, "sync", time.time(), self.db.encrypt_run_transactions(updates))
+            conn.execute("INSERT INTO batches(bank_key,cursor,payload,created) VALUES ('bank-one',?,?,?)",
+                         (updates[-1], self.db.encrypt(updates), time.time()))
+            conn.execute("""INSERT INTO batches(bank_key,cursor,payload,created,state,replay_job_id)
+                VALUES ('bank-one',?,?,?,'delivered',?)""",
+                (updates[-1], self.db.encrypt(updates), time.time(), active_job["id"]))
+        preserved_tables = ("auth_sessions", "oidc_states", "link_sessions", "service_secrets", "connections", "profiles", "cursors", "ledger")
+        with self.db.connect() as conn:
+            before = {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in preserved_tables}
+        path = "/api/maintenance"
+        self.assertEqual(self.app.test_client().post(path, json={"clear_history": True}, base_url=BASE,
+                                                     headers={"Origin": BASE}).status_code, 401)
+        self.assertEqual(self.post(path, {"clear_history": True, "history_days": 7}).status_code, 400)
+        self.assertEqual(self.post(path, {"clear_history": True}).status_code, 200)
+        self.assertEqual(self.admin.get(f"/api/runs/{old_run}/transactions", base_url=BASE).status_code, 404)
+        self.assertEqual(self.admin.get(f"/api/account-results/{old_result}/transaction", base_url=BASE).status_code, 404)
+        self.assertEqual(self.admin.get(f"/api/jobs/{old_job}", base_url=BASE).status_code, 404)
+        self.assertEqual(self.db.run_transactions(active_run, 1)["transactions"][0]["details"], TX)
+        self.db.lease(active_job)
+        with self.db.connect() as conn:
+            remaining_batches = conn.execute("SELECT state,replay_job_id FROM batches ORDER BY id").fetchall()
+            self.assertEqual([tuple(row) for row in remaining_batches], [("pending", None), ("delivered", active_job["id"])])
+            self.assertEqual(conn.execute("SELECT count(*) FROM run_events WHERE run_id=?", (old_run,)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM batch_exports").fetchone()[0], 0)
+            for table in preserved_tables:
+                self.assertEqual(conn.execute(f"SELECT * FROM {table}").fetchall(), before[table], table)
+        self.assertEqual(len(list((self.root / "exports").rglob("*.csv"))), 1)
+
     def test_custom_csv_replay_preserves_cursor_and_records_each_batch_hash(self):
         self.setup_bank()
         worker = Worker(self.db, self.plaid, self.root / "exports")

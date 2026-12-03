@@ -452,6 +452,11 @@ encrypted. Restrict storage access. Retention pruning deletes old completed
 history and delivered staging batches, preserving active state, pending data
 and deduplication ledger. Manage CSV retention separately after Data Importer
 has consumed files. Avoid editing generated batch files during delivery.
+**Clear transaction history** removes past runs, including pulled transactions,
+failed payloads, and progress logs, along with completed jobs and delivered or
+cancelled staging data. In-flight runs and pending batches are kept for recovery.
+Profiles, bank connections, credentials, sign-in sessions, and export files
+are kept.
 
 ## Export, backup, restore and password changes
 

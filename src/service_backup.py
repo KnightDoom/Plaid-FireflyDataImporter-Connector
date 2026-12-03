@@ -13,6 +13,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 from direct_profiles import missing_direct_profiles
+from export_format import CONNECTION_EXPORT_FIELDS
 from service_migrate import decrypt_export, encrypt_export, import_document
 from service_store import Database, identifier
 from service_locking import service_lock
@@ -149,7 +150,7 @@ def import_bundle(database, document, password, environment):
         for profile in profiles:
             conn.execute("INSERT INTO profiles VALUES (?,?,?)", (profile["id"], str(profile["name"])[:120], database.encrypt(profile["config"])))
         for c in connections:
-            config = {k: c[k] for k in ("accounts", "ignore_accounts", "destination") if k in c}
+            config = {k: c[k] for k in ("accounts", "ignore_accounts", "destination", *CONNECTION_EXPORT_FIELDS) if k in c}
             conn.execute("INSERT INTO connections(key,profile,environment,item_id,institution_id,institution_name,token,config,metadata,enabled,created) VALUES (?,?,?,?,?,?,?,?,?,0,?)",
                 (c["key"], c["profile"], environment, c["item_id"], c.get("institution_id"), str(c.get("institution_name") or "Imported bank")[:160],
                  database.encrypt(c["access_token"]), database.encrypt(config), database.encrypt(c["accounts_metadata"]), time.time()))

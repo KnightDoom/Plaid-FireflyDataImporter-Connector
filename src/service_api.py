@@ -715,7 +715,26 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
 
     @app.post("/api/maintenance")
     def maintenance():
-        days = int(body().get("history_days", 90))
+        data = body()
+        if "clear_history" in data:
+            if data["clear_history"] is not True or "history_days" in data:
+                raise ValueError("Select either clear transaction history or a retention period.")
+            inactive_runs = """SELECT runs.id FROM runs LEFT JOIN jobs
+                ON jobs.id=runs.job_id AND jobs.state='running' AND jobs.attempts=runs.attempt
+                WHERE runs.finished IS NOT NULL OR jobs.id IS NULL"""
+            with db.connect(True) as conn:
+                conn.execute(f"DELETE FROM account_runs WHERE run_id IN ({inactive_runs})")
+                conn.execute(f"DELETE FROM runs WHERE id IN ({inactive_runs})")
+                # A running or queued replay uses its batch as a checkpoint even after delivery.
+                conn.execute("""DELETE FROM batches WHERE state IN ('delivered','cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=batches.replay_job_id
+                        AND jobs.state IN ('queued','running'))""")
+                conn.execute("""DELETE FROM jobs WHERE state IN ('done','failed','cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM batches WHERE replay_job_id=jobs.id)""")
+                conn.execute("INSERT INTO audit(at,action,target) VALUES (?,'clear_transaction_history','history')",
+                             (time.time(),))
+            return jsonify(ok=True)
+        days = int(data.get("history_days", 90))
         if not 7 <= days <= 3650:
             raise ValueError("Retention must be 7–3650 days.")
         before = time.time() - days * 86400
