@@ -101,6 +101,7 @@ health route, admin APIs, login or debug/docs routes.
 - SQLite lives at `/config/state.sqlite`; it includes the original ledger,
   cursors and balance snapshots plus new service tables. SQLite uses WAL on a
   local volume; do not share it across machines or network filesystems.
+  See the [SQLite database layout](#sqlite-database-layout) for the table map.
 - Exports live at `/exports/<bank-key>/` by default, with a configurable bank
   subdirectory beneath `EXPORT_ROOT`. Paths cannot escape that root. Mount the
   export volume into Data Importer as before.
@@ -122,6 +123,52 @@ health route, admin APIs, login or debug/docs routes.
 For an upgrade, stop the old scheduled worker before migration and leave it
 disabled afterwards. Do not run legacy sync and service workers simultaneously
 against the same database. Back up existing SQLite and export files first.
+
+### SQLite database layout
+
+`STATE_DB` selects the live database path. The dashboard download is named
+`connector.sqlite`. This table map covers the current service schema, including
+the tables inherited from legacy sync.
+
+| Table | Primary key | What it stores |
+| --- | --- | --- |
+| `profiles` | `id` | A named set of Firefly and Data Importer settings, stored in encrypted `config`. |
+| `connections` | `key` | A Plaid Item (bank connection), its profile, institution, environment and status. The access `token`, mapping `config` and account `metadata` are encrypted. |
+| `service_secrets` | `name` | Encrypted `value` for Plaid API credentials saved through recovery, keyed by environment. |
+| `service_meta` | `key` | Schema version and an encrypted check value used to verify the connector key. |
+| `cursors` | `item_key` | The Plaid sync cursor for a connection, used to resume an incremental pull. |
+| `ledger` | `external_id` | Per-transaction fingerprint and processing status, with the Firefly transaction group ID when available. |
+| `balance_snapshots` | `id` | Account balance history by connection, account and pull time, with currency and account metadata. |
+| `jobs` | `id` | The worker queue, including trigger, state, retries and worker lease. |
+| `batches` | `id` | Staged Plaid changes, with an encrypted `payload`, cursor, delivery state and optional replay information. |
+| `batch_exports` | `batch_id`, `account_id` | Per-account output path reservation and publish/delivery state for a batch. |
+| `runs` | `id` | Sync attempt history, including associated job, connection, timing, outcome and error details. |
+| `account_runs` | `id` | Per-account results for a run, with counts, error code and output path. |
+| `receipts` | `digest` | Webhook receipt metadata and handling outcome, tracked by delivery digest. |
+| `audit` | `id` | Timestamped administrative actions and their targets. |
+| `link_sessions` | `id` | Temporary Plaid Link setup or update state, including the encrypted Link `token`. |
+| `auth_sessions` | `digest` | Active dashboard sign-ins, including the cookie digest, CSRF token, expiry, login method and identity. |
+| `oidc_states` | `digest` | In-progress Authentik sign-ins, with expiry, browser binding and encrypted `payload`. |
+| `login_limits` | `address` | Temporary failed local login counters by client address. |
+
+SQLite enforces foreign keys from `connections.profile` to `profiles.id`,
+`jobs.bank_key` to `connections.key`, `batch_exports.batch_id` to `batches.id`,
+and `account_runs.run_id` to `runs.id`. The worker also uses `connections.key`
+as `bank_key` in batches and runs and as `item_key` in cursors and balance
+snapshots. `runs.job_id` associates a run with its queue job. Plaid's own Item
+identifier is `connections.item_id` and is unique within each Plaid environment.
+
+To see the exact columns, types and indexes in a downloaded snapshot without
+reading any row values, run these commands from the directory containing it.
+
+```sh
+sqlite3 -readonly connector.sqlite '.tables'
+sqlite3 -readonly connector.sqlite '.schema'
+```
+
+The snapshot is readable as SQLite without the connector key. The matching key
+is needed to decrypt protected fields and restore the snapshot. Output paths in
+the database reference files on the export volume, which is backed up separately.
 Set `CONFIG_VOLUME_NAME` and `EXPORT_VOLUME_NAME` to the **actual existing volume
 names**, using `docker volume ls`; legacy Compose usually prefixes names with
 its project name. Different defaults will create new volumes and appear empty.
@@ -434,9 +481,18 @@ docker compose run --rm --no-deps worker backup --output /config/backups/state-Y
 ```
 
 The dashboard also offers **Download SQLite snapshot**. These snapshots use the
-SQLite backup API, including committed WAL state, and remove login/OIDC sessions.
-Copy the file to protected backup storage and protect its encryption key
-separately. Do not copy a running `.sqlite` file alone and assume WAL is included.
+SQLite backup API, including committed WAL state. Copy the file to protected
+backup storage and protect its encryption key separately. Do not copy a running
+`.sqlite` file alone and assume WAL is included.
+
+The SQLite snapshot and the snapshot inside a full recovery bundle keep the
+`auth_sessions`, `oidc_states` and `login_limits` tables but empty their rows.
+Downloading a backup leaves current dashboard sessions active. After restoring
+it, the dashboard requires a fresh sign-in because the old browser cookie has
+no matching session record. Any in-progress Authentik sign-in must be started
+again, and temporary failed-login counters start empty. Saved bank connections,
+profiles and sync data are carried in the snapshot. Plaid Link uses the separate
+`link_sessions` table, which the snapshot retains.
 
 For portable configuration or a complete database/key/secret bundle:
 
