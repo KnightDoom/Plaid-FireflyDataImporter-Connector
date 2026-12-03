@@ -66,7 +66,7 @@ def main():
         try:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(channel="msedge", headless=True)
-                page = browser.new_page(viewport={"width": 1360, "height": 1000})
+                page = browser.new_page(viewport={"width": 1360, "height": 1000}, color_scheme="dark")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.route("https://cdn.plaid.com/**", lambda route: route.fulfill(content_type="text/javascript", body="""
@@ -75,6 +75,22 @@ def main():
                 """))
                 page.goto(origin)
                 assert page.request.get(origin + "/health").status == 200
+                appearance = page.get_by_label("Appearance")
+                expect(appearance).to_have_value("system")
+                expect(page.locator("#login-panel")).to_have_css("background-color", "rgb(25, 40, 50)")
+                page.emulate_media(color_scheme="light")
+                expect(page.locator("#login-panel")).to_have_css("background-color", "rgb(255, 255, 255)")
+                appearance.select_option("dark")
+                page.reload()
+                expect(appearance).to_have_value("dark")
+                expect(page.locator("#login-panel")).to_have_css("background-color", "rgb(25, 40, 50)")
+                page.emulate_media(color_scheme="dark")
+                appearance.select_option("light")
+                expect(page.locator("#login-panel")).to_have_css("background-color", "rgb(255, 255, 255)")
+                appearance.select_option("system")
+                page.reload()
+                expect(appearance).to_have_value("system")
+                expect(page.locator("#login-panel")).to_have_css("background-color", "rgb(25, 40, 50)")
                 page.locator("#login-password").fill(PASSWORD)
                 page.get_by_role("button", name="Sign in", exact=True).click()
                 expect(page.locator("#workspace")).to_be_visible()

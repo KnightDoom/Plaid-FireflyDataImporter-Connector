@@ -5,18 +5,51 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Add a bank account · Plaid / Firefly</title>
   <style>
-    :root{color-scheme:light;--ink:#17212b;--muted:#526474;--line:#d9e0e6;--accent:#1769aa}
-    *{box-sizing:border-box}body{margin:0;background:#f4f7f9;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+    :root {
+      color-scheme: light;
+      --ink: #17212b;
+      --muted: #526474;
+      --line: #d9e0e6;
+      --accent: #1769aa;
+      --page: #f4f7f9;
+      --panel: #fff;
+      --notice: #eaf4fc;
+      --field-border: #b9c5cf;
+      --secondary-bg: #e8eef3;
+      --focus: #80b9e4;
+      --error-border: #b62e37;
+      --error-ink: #9d2129;
+      --link: #125c99;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --ink: #e4edf2;
+        --muted: #a9bdc9;
+        --line: #344b58;
+        --page: #101b23;
+        --panel: #192832;
+        --notice: #203747;
+        --field-border: #627e8e;
+        --secondary-bg: #2b404d;
+        --focus: #93caff;
+        --error-border: #f49da6;
+        --error-ink: #ffb7bd;
+        --link: #a4d2ff;
+      }
+    }
+    textarea { background: Field; color: FieldText; }
+    *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
     main{max-width:1080px;margin:auto;padding:32px 20px 60px}h1,h2{line-height:1.2}h1{margin-bottom:8px}h2{font-size:1.25rem}
-    p,.help{color:var(--muted)}.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:22px;margin-top:20px}
-    .notice{background:#eaf4fc;border-left:4px solid var(--accent);padding:14px 18px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
-    label{display:block;font-weight:600}input,select,button{font:inherit;border-radius:7px;padding:10px;width:100%;border:1px solid #b9c5cf}
+    p,.help{color:var(--muted)}.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px;margin-top:20px}
+    .notice{background:var(--notice);border-left:4px solid var(--accent);padding:14px 18px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+    label{display:block;font-weight:600}input,select,button{font:inherit;border-radius:7px;padding:10px;width:100%;border:1px solid var(--field-border)}
     input,select{margin-top:5px}button{width:auto;background:var(--accent);color:white;font-weight:650;cursor:pointer;border:0}
-    button.secondary{background:#e8eef3;color:var(--ink)}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #80b9e4;outline-offset:2px}
+    button.secondary{background:var(--secondary-bg);color:var(--ink)}button:disabled{opacity:.5;cursor:default}:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
     .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:18px}.help{font-size:.9rem;font-weight:400;margin:6px 0}
-    #status{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;border:1px solid var(--line);border-radius:8px;background:white;margin-top:20px}
-    #status[data-error=true]{border-color:#b62e37;color:#9d2129}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:850px}td,th{text-align:left;padding:12px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-    td input{min-width:110px}td:first-child{max-width:300px}code{overflow-wrap:anywhere}.small{font-size:.9rem}input[type=checkbox]{width:auto;min-width:auto}a{color:#125c99}#connections>article{border-top:1px solid var(--line);margin-top:24px;padding-top:12px}
+    #status{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--panel);margin-top:20px}
+    #status[data-error=true]{border-color:var(--error-border);color:var(--error-ink)}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;min-width:850px}td,th{text-align:left;padding:12px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+    td input{min-width:110px}td:first-child{max-width:300px}code{overflow-wrap:anywhere}.small{font-size:.9rem}input[type=checkbox]{width:auto;min-width:auto}a{color:var(--link)}#connections>article{border-top:1px solid var(--line);margin-top:24px;padding-top:12px}
     @media(max-width:650px){.grid{grid-template-columns:1fr}main{padding:20px 12px}.panel{padding:16px}h1{font-size:1.8rem}}
   </style>
   <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js" defer></script>

@@ -244,7 +244,7 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
 
     @app.get("/assets/<name>")
     def assets(name):
-        if name not in {"admin.js", "admin.css"}:
+        if name not in {"admin.js", "admin.css", "theme.js"}:
             abort(404)
         return send_from_directory(STATIC, name)
 

@@ -3,12 +3,26 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Bank connections · Firefly connector</title>
+  <script src="/assets/theme.js"></script>
   <link rel="stylesheet" href="/assets/admin.css">
   <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js" defer></script>
   <script src="/assets/admin.js" defer></script>
 </head>
 <body>
-<header><div><span class="eyebrow">FIREFLY CONNECTOR</span><h1>Bank connections</h1></div><div><span id="environment" class="badge">Private administration</span><button id="logout" class="secondary" hidden aria-description="End this admin session and clear the dashboard’s browser state.">Sign out</button></div></header>
+<header>
+  <div><span class="eyebrow">FIREFLY CONNECTOR</span><h1>Bank connections</h1></div>
+  <div class="header-actions">
+    <span id="environment" class="badge">Private administration</span>
+    <label class="theme-control" hidden>Appearance
+      <select id="theme-preference">
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </label>
+    <button id="logout" class="secondary" hidden aria-description="End this administrator session and return to the sign-in page.">Sign out</button>
+  </div>
+</header>
 <main>
   <p id="status" role="status" aria-live="polite">Connecting to your private service…</p>
   <section id="login-panel" class="panel narrow" hidden>
