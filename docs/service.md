@@ -501,6 +501,10 @@ and the time before routine notification cards close.
 **Export selected profile** includes bank connections and mappings, saved Data
 Importer profiles with their CSV layouts, and Direct Mode Profiles. The
 dashboard can export these as plaintext or password-encrypted JSON.
+Use **Import a selected profile** to open that file or paste its contents.
+Choose an existing or new target profile ID and preview the import.
+Enable **Import delivery profiles only** to copy definitions while keeping
+existing bank connections and other settings.
 Encrypted JSON uses AES-256-GCM/PBKDF2 and is compatible
 with both local HTML tools. Normal operations need no browser token exposure.
 Export files/passwords must be protected; export excludes the Plaid API secret.

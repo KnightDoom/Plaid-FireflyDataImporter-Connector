@@ -399,9 +399,11 @@ function showLogin() {
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   editNotifications();
   $("import-password").value = ""; $("import-document").value = "";
+  $("import-file").value = ""; $("import-profiles-only").checked = false;
   for (const id of ["banks","deleted-banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select","importer-profile-list","direct-profile-list"]) $(id).replaceChildren();
   $("deleted-bank-connections").hidden = true;
   $("deleted-bank-connections").open = false;
+  $("import-profile-options").replaceChildren();
   for (const id of ["profile-id","profile-name","profile-url","profile-start","profile-importers","export-password","recovery-input","recovery-password","recovery-import-password"]) $(id).value = "";
   debugLog.length = 0; renderDebugLog();
   fireflyAccounts = null; clearImportReview(); $("debug-state").value = ""; $("debug-state-preview").hidden = true;
@@ -411,6 +413,7 @@ function activate() {
   $("notification-bell").hidden = false;
   restoreNotificationHistory();
   if (location.hash === "#view-history") showView("history");
+  if (location.hash === "#profile-import-heading") showView("transfer");
 }
 function restoreLink() {
   const saved = sessionStorage.getItem("connector-link");
@@ -978,6 +981,7 @@ async function refresh(resetEditor = false, {activityOnly = false, background = 
     if (!state.profiles.some(p => p.id === selected)) selected = state.profiles[0]?.id || "";
     $("profile-select").innerHTML = state.profiles.length ? state.profiles.map(p => `<option value="${escape(p.id)}">${escape(p.name)} (${escape(p.id)})</option>`).join("") : '<option value="">Create your first profile</option>';
     $("profile-select").value = selected;
+    $("import-profile-options").replaceChildren(...state.profiles.map(profile => new Option(profile.name, profile.id)));
     if (resetEditor) editProfile(selected);
     renderBanks(); renderHistory();
     return true;
@@ -1713,20 +1717,43 @@ function clearImportReview() {
   $("confirm-import").disabled = true;
 }
 $("import-form").addEventListener("input", clearImportReview);
+$("import-file").addEventListener("change", async event => {
+  const input = event.target, file = input.files[0];
+  if (!file) return;
+  const documentInput = $("import-document");
+  clearImportReview();
+  documentInput.value = "";
+  try {
+    const text = await file.text();
+    if (input.files[0] !== file || documentInput.value) return;
+    clearImportReview();
+    documentInput.value = text;
+  } catch (_) {
+    status("Could not read the selected export file.", true);
+  } finally {
+    if (input.files[0] === file) input.value = "";
+  }
+});
+function profileImportRequest() {
+  return {profile:$("import-profile").value.trim(), document:$("import-document").value,
+    password:$("import-password").value, profiles_only:$("import-profiles-only").checked};
+}
 $("import-form").onsubmit = e => {e.preventDefault();action(e.submitter,async () => {
   clearImportReview();
-  const request = {profile:$("import-profile").value.trim(),document:$("import-document").value,password:$("import-password").value};
+  const request = profileImportRequest();
   const preview = await api("/api/import/preview", request);
-  if (!state || request.profile !== $("import-profile").value.trim() || request.document !== $("import-document").value || request.password !== $("import-password").value) return;
+  const current = profileImportRequest();
+  if (!state || Object.keys(request).some(key => request[key] !== current[key])) return;
   $("import-review").hidden = false;
   $("import-review-details").textContent = [
     `${preview.new_profile ? "New" : "Existing"} profile ${preview.profile} (${preview.environment})`,
     `${preview.mode === "direct" ? "Direct import" : "Data Importer"} · ${preview.dry_run ? "Dry run" : "Live"}`,
+    ...(request.profiles_only ? ["Delivery profiles only"] : []),
     `Importer profiles: ${preview.importer_profiles.join(", ") || "None"}`,
     ...((preview.direct_profiles || []).length ? [`Direct mode profiles: ${preview.direct_profiles.join(", ")}`] : []),
     ...preview.conflicts, ...preview.warnings
   ].join("\n");
-  table("import-review-banks", ["Bank", "Action", "Mapped accounts", "Ignored accounts", "CSV destination"],
+  if (preview.banks.length) table("import-review-banks", ["Bank", "Action", "Mapped accounts", "Ignored accounts", "CSV destination"],
     preview.banks.map(bank => [bank.key, bank.action, bank.mappings, bank.ignored, bank.destination]));
   const mappings = preview.banks.flatMap(bank => bank.account_mappings.map(mapping =>
     [bank.key, mapping.account, mapping.firefly_account_id, mapping.currency,
@@ -1739,8 +1766,9 @@ $("confirm-import").onclick = event => action(event.currentTarget, async () => {
   const request = reviewedImport;
   clearImportReview();
   const result = await api("/api/import", request);
-  $("import-document").value = "";$("import-password").value = "";selected = request.profile;
-  await refresh(true);status(result.imported ? `Imported ${result.imported} bank(s). Review destinations and account mappings.` : "Configuration imported.");
+  $("import-document").value = "";$("import-password").value = "";$("import-profiles-only").checked = false;selected = request.profile;
+  await refresh(true);status(result.imported ? `Imported ${result.imported} bank(s). Review destinations and account mappings.`
+    : request.profiles_only ? "Delivery profiles imported." : "Configuration imported.");
 }).then(() => { $("confirm-import").disabled = !reviewedImport; });
 $("export-form").onsubmit = e => {e.preventDefault();action(e.submitter,async () => {
   $("export-document").value = "";const encrypted = $("export-format").value === "encrypted";
@@ -1878,6 +1906,9 @@ window.addEventListener("hashchange", () => {
     showView("history");
     $("view-history").focus();
     loadActivityView();
+  } else if (location.hash === "#profile-import-heading" && !$("workspace").hidden) {
+    showView("transfer");
+    $("profile-import-heading").focus();
   } else if (!location.hash) showView("manage");
 });
 (async () => {

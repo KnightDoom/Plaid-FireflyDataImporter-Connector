@@ -1101,6 +1101,26 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.post("/api/import", request).status_code, 409)
         self.assertEqual(self.db.profile("target")["config"], expected)
 
+    def test_selected_profile_can_import_definitions_without_conflicting_bank_connections(self):
+        self.setup_bank()
+        path = "/api/import"
+        direct = {"everyday": {"fields": {"description": "name"}}}
+        config = dict(self.db.profile("person-one")["config"], direct_profiles=direct)
+        self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": config}).status_code, 200)
+        export = self.post("/api/export", {"profile": "person-one", "encrypted": False}).json
+        target = {"mode": "direct", "dry_run": False}
+        self.assertEqual(self.post("/api/profiles", {"id": "target", "config": target}).status_code, 200)
+        request = {"profile": "target", "document": export}
+        self.assertEqual(self.post(path + "/preview", request).json["conflicts"], ["Bank key already exists: bank-one."])
+        request["profiles_only"] = True
+        before = self.db.connection("bank-one")
+        preview = self.post(path + "/preview", request).json
+        self.assertEqual((preview["banks"], preview["conflicts"]), ([], []))
+        self.assertEqual(self.post(path, request).json, {"imported": 0})
+        self.assertEqual(self.db.profile("target")["config"],
+                         {**target, "importer_profiles": IMPORTER, "direct_profiles": direct})
+        self.assertEqual(self.db.connection("bank-one"), before)
+
     def test_env_import_preview_redacts_credentials_and_rechecks_conflicts(self):
         export_root = self.root / "exports"
         destination = export_root / "migration"

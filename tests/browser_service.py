@@ -515,6 +515,23 @@ def main():
                 envelope = json.loads(page.locator("#export-document").input_value())
                 assert envelope["format"] == "plaid-firefly-link-encrypted"
                 assert "synthetic-access-token" not in json.dumps(envelope)
+                page.get_by_role("link", name="Import a selected profile").click()
+                expect(page.get_by_role("heading", name="Import a selected profile")).to_be_visible()
+                page.locator("#import-profile").fill("recovery-person")
+                page.locator("#import-file").set_input_files({
+                    "name": "selected-profile.json", "mimeType": "application/json",
+                    "buffer": json.dumps(envelope).encode(),
+                })
+                expect(page.locator("#import-document")).to_have_value(json.dumps(envelope))
+                page.locator("#import-password").fill("synthetic browser export password")
+                page.get_by_label("Import delivery profiles only").check()
+                page.get_by_role("button", name="Preview import").click()
+                expect(page.locator("#import-review")).to_contain_text("Delivery profiles only")
+                expect(page.locator("#import-review")).to_contain_text("Importer profiles: renamed-standard")
+                page.get_by_role("button", name="Import configuration", exact=True).click()
+                expect(page.locator("#status")).to_contain_text("Delivery profiles imported")
+                assert "renamed-standard" in database.profile("recovery-person")["config"]["importer_profiles"]
+                assert [bank["key"] for bank in database.snapshot()["connections"]] == ["bank-one"]
                 second = {"format":"plaid-firefly-link","version":1,"environment":"sandbox","items":[{
                     "key":"second-bank","item_id":"second-item","access_token":"synthetic-second-token",
                     "accounts":{},"accounts_metadata":[{"account_id":"savings","name":"Savings","balances":{"current":None,"iso_currency_code":"USD"}}]}]}

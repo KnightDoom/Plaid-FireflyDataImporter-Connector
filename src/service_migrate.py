@@ -109,6 +109,9 @@ def parse_import_source(source):
 def import_document(db, data, environment, *, preview=False):
     from service_api import validate_profile, validate_mapping
     profile_id = identifier(data.get("profile", "default"))
+    profiles_only = data.get("profiles_only", False)
+    if type(profiles_only) is not bool:
+        raise ValueError("Choose whether to import delivery profiles only.")
     document, guided = parse_import_source(data.get("document", {}))
     if not isinstance(document, dict):
         raise ValueError("Expected a configuration object.")
@@ -121,24 +124,30 @@ def import_document(db, data, environment, *, preview=False):
         for field in PROFILE_DEFINITIONS:
             if isinstance(config.get(field), str):
                 config[field] = json.loads(config[field])
-        if isinstance(config.get("dry_run"), str):
+        if not profiles_only and isinstance(config.get("dry_run"), str):
             if config["dry_run"].lower() not in {"true", "false"}:
                 raise ValueError("DRY_RUN must be true or false.")
             config["dry_run"] = config["dry_run"].lower() == "true"
+    if profiles_only:
+        config = {field: config[field] for field in PROFILE_DEFINITIONS if field in config}
+        if not any(config.values()):
+            raise MigrationError("This file has no Data Importer or Direct Mode Profiles to import.")
     validate_profile(config)
     if "PLAID_ITEMS_JSON" in document or guided:
-        items = document.get("PLAID_ITEMS_JSON", {"items": []})
-        if isinstance(items, str):
-            items = json.loads(items)
-        items = items["items"]
+        items = []
+        if not profiles_only:
+            bank_data = document.get("PLAID_ITEMS_JSON", {"items": []})
+            if isinstance(bank_data, str):
+                bank_data = json.loads(bank_data)
+            items = bank_data["items"]
         env = document.get("PLAID_ENV", environment)
     else:
         if document.get("format") != "plaid-firefly-link" or document.get("version") != 1:
             raise ValueError("Use a Link export or an object containing PLAID_ITEMS_JSON.")
-        items, env = document.get("items", []), document.get("environment")
+        items, env = ([] if profiles_only else document.get("items", [])), document.get("environment")
     if env != environment:
         raise MigrationError("The configuration targets a different Plaid environment.")
-    destinations = document.get("IMPORTER_DESTINATIONS_JSON", {})
+    destinations = {} if profiles_only else document.get("IMPORTER_DESTINATIONS_JSON", {})
     if isinstance(destinations, str):
         destinations = json.loads(destinations)
     has_profiles = any(config.get(field) for field in PROFILE_DEFINITIONS)
