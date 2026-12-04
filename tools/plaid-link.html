@@ -98,8 +98,15 @@
     } catch (_) { throw new Error("Cannot decrypt export. Check the password and make sure the complete JSON was pasted."); }
   }
   function normalize(document) {
-    if (!document || document.format !== FORMAT || document.version !== 1 || !["sandbox", "production"].includes(document.environment) || !Array.isArray(document.items) || !document.items.length)
-      throw new Error("Expected a version 1 Plaid Link JSON export with at least one bank.");
+    if (!document || document.format !== FORMAT || document.version !== 1 || !["sandbox", "production"].includes(document.environment) || !Array.isArray(document.items))
+      throw new Error("Expected a version 1 Plaid Link JSON export.");
+    const {direct_profiles, importer_profiles} = document;
+    for (const [profiles, label] of [[direct_profiles, "Direct mode"], [importer_profiles, "Data Importer"]]) {
+      if (profiles !== undefined && (!profiles || typeof profiles !== "object" || Array.isArray(profiles)))
+        throw new Error(`${label} profiles must be a JSON object.`);
+    }
+    if (!document.items.length && !Object.keys(direct_profiles || {}).length && !Object.keys(importer_profiles || {}).length)
+      throw new Error("The export contains no banks or delivery profiles.");
     const keys = new Set();
     const items = document.items.map(item => {
       if (!item || !/^[A-Za-z0-9_-]{1,80}$/.test(item.key) || keys.has(item.key) || typeof item.access_token !== "string" || !item.access_token)
@@ -117,10 +124,7 @@
       for (const [id, mapping] of Object.entries(mappings)) if (!ignored.includes(id) && !Object.prototype.hasOwnProperty.call(accounts, id)) accounts[id] = mapping;
       return {...item, accounts, ignore_accounts:ignored};
     });
-    const direct_profiles = document.direct_profiles;
-    if (direct_profiles !== undefined && (!direct_profiles || typeof direct_profiles !== "object" || Array.isArray(direct_profiles)))
-      throw new Error("Direct mode profiles must be a JSON object.");
-    return {environment:document.environment, items, direct_profiles};
+    return {environment:document.environment, items, direct_profiles, importer_profiles};
   }
   async function read(source, password) {
     if (source.length > 8000000) throw new Error("Export is too large.");

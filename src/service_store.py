@@ -16,6 +16,13 @@ from cryptography.fernet import Fernet
 from export_format import cursor_hash
 from plaid_firefly import Store
 
+SETTING_LIMITS = {
+    "job_retries": (7, 0, 20),
+    "retry_delay_seconds": (15, 1, 3600),
+    "history_days": (90, 7, 3650),
+    "notification_seconds": (8, 0, 120),
+}
+
 
 class DatabaseKeyError(ValueError):
     """The configured SQLite encryption key is missing or malformed."""
@@ -187,9 +194,29 @@ class Database:
             row = db.execute("SELECT value FROM service_secrets WHERE name=?", ("plaid:" + environment,)).fetchone()
         return self.decrypt(row[0]) if row else {"client_id": setting("PLAID_CLIENT_ID"), "secret": setting("PLAID_SECRET")}
 
-    def audit(self, action, target):
-        with self.connect() as db:
+    def audit(self, action, target, *, timeout=30):
+        with self.connect(timeout=timeout) as db:
             db.execute("INSERT INTO audit(at,action,target) VALUES (?,?,?)", (time.time(), action, target))
+
+    def settings(self, conn):
+        row = conn.execute("SELECT value FROM service_meta WHERE key='settings'").fetchone()
+        defaults = {key: limits[0] for key, limits in SETTING_LIMITS.items()}
+        return {**defaults, **(json.loads(row["value"]) if row else {})}
+
+    def update_settings(self, changes):
+        if not changes or changes.keys() - SETTING_LIMITS.keys():
+            raise ValueError("Choose supported service settings.")
+        for key, value in changes.items():
+            _, minimum, maximum = SETTING_LIMITS[key]
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{key.replace('_', ' ').capitalize()} must be an integer from {minimum} to {maximum}.")
+        with self.connect(True) as conn:
+            settings = {**self.settings(conn), **changes}
+            conn.execute("""INSERT INTO service_meta(key,value) VALUES ('settings',?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (json.dumps(settings),))
+            conn.execute("INSERT INTO audit(at,action,target) VALUES (?,'save_settings',?)",
+                         (time.time(), ", ".join(sorted(changes))))
+        return settings
 
     def profile(self, profile_id):
         with self.connect() as db:
@@ -334,6 +361,7 @@ class Database:
     def snapshot(self):
         with self.connect() as db:
             db.execute("BEGIN")
+            settings = self.settings(db)
             profiles = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY id")]
             connections = [dict(row) for row in db.execute("SELECT * FROM connections ORDER BY profile,key")]
             hashes = {row["item_key"]: cursor_hash(row["cursor"]) for row in db.execute("SELECT item_key,cursor FROM cursors")}
@@ -360,6 +388,9 @@ class Database:
         for row in profiles:
             row["config"] = self.decrypt(row["config"])
             row["has_firefly_token"] = bool(row["config"].pop("firefly_token", ""))
+            if notifications := row["config"].pop("notifications", {}):
+                row["notifications"] = {event: notifications.get(event, False) for event in ("success", "failure")}
+                row["notifications"]["providers"] = [provider for provider in ("ntfy", "apprise") if provider in notifications]
         for row in connections:
             row.pop("token")
             row["cursor_hash"] = hashes.get(row["key"], "")
@@ -371,7 +402,7 @@ class Database:
             row["counts"] = json.loads(row["counts"])
         with self.connect() as db:
             history["reconciliation"] = [dict(r) for r in db.execute("SELECT * FROM ledger WHERE status IN ('review_modified','review_removed') ORDER BY external_id LIMIT 200")]
-        return {"profiles": profiles, "connections": connections, **history}
+        return {"profiles": profiles, "connections": connections, "settings": settings, **history}
 
 
 def token_digest(value):

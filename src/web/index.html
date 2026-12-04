@@ -20,18 +20,28 @@
         <option value="dark">Dark</option>
       </select>
     </label>
+    <button id="notification-bell" type="button" class="secondary" aria-label="Notification history" aria-controls="notification-history" aria-expanded="false" hidden>
+      <span aria-hidden="true">&#128276;</span><span id="notification-count" aria-hidden="true" hidden></span>
+    </button>
     <button id="logout" class="secondary" hidden aria-description="End this administrator session and return to the sign-in page.">Sign out</button>
+    <aside id="notification-history" aria-labelledby="notification-history-heading" hidden>
+      <div class="notification-history-heading">
+        <h2 id="notification-history-heading">Notifications</h2>
+        <button id="dismiss-all-notifications" type="button" class="secondary small">Dismiss all</button>
+      </div>
+      <p id="empty-notification-history">No notifications.</p>
+      <ol id="notification-list" aria-label="Recent notifications" tabindex="0"></ol>
+    </aside>
   </div>
 </header>
 <main>
-  <p id="status" role="status" aria-live="polite">Connecting to your private service…</p>
   <section id="login-panel" class="panel narrow" hidden>
     <h2>Administrator sign in</h2><p>Profiles and financial connection data are available only to the administrator.</p>
     <p><a id="sso-login" href="/auth/oidc/login" hidden>Sign in with Authentik</a></p>
     <form id="login-form"><label>Password<input id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></label><button aria-description="Open the private dashboard using the local administrator password.">Sign in</button></form>
   </section>
   <div id="workspace" hidden>
-    <nav aria-label="Dashboard"><button data-view="manage" class="active" aria-description="Manage profiles, bank connections and account mappings.">Profiles &amp; accounts</button><button data-view="history" aria-description="Review sync jobs, account delivery outcomes, webhook receipts and diagnostics.">Activity &amp; results</button><button data-view="transfer" aria-description="Open configuration transfer, recovery and history retention tools.">Import, export &amp; maintenance</button><button id="refresh" class="secondary" aria-description="Reload saved dashboard state and job results. Account mapping rows reload from saved values.">Refresh</button></nav>
+    <nav aria-label="Dashboard"><button data-view="manage" class="active" aria-description="Manage profiles, bank connections and account mappings.">Profiles &amp; accounts</button><button data-view="history" aria-description="Review sync jobs, account delivery outcomes, webhook receipts and diagnostics.">Activity &amp; results</button><button data-view="transfer" aria-description="Open configuration transfer, recovery and history retention tools.">Import, export &amp; maintenance</button><button data-view="settings">Settings</button><button id="refresh" class="secondary" aria-description="Reload saved dashboard state and job results. Account mapping rows reload from saved values.">Refresh</button></nav>
     <section id="view-manage">
       <div class="toolbar"><label class="grow">Profile<select id="profile-select"></select></label><button id="new-profile" class="secondary" aria-description="Open a blank connector profile for a separate set of banks and settings.">New profile</button></div>
       <details class="panel" id="profile-editor" open><summary>Profile &amp; Firefly destination</summary>
@@ -46,6 +56,7 @@
         </div>
         <details class="importer-editor" id="direct-profile-editor">
           <summary>Direct Mode Profiles</summary>
+          <p class="help">Hover over a dotted label or tab to its field for a description.</p>
           <p class="help">Choose which Plaid field Firefly receives for each setting. Save the profile, then assign it to an account under <strong>Accounts &amp; mappings</strong>.</p>
           <p class="help">Description and transaction date each need a source. Sources are tried from top to bottom. Notes include every populated source in order.</p>
           <p class="help">The connector derives the amount, direction, currency and transaction ID from Plaid and uses the mapped Firefly asset account.</p>
@@ -67,6 +78,31 @@
             <div class="button-row"><button id="check-importer-profiles" type="button" class="secondary small" aria-description="Validate the advanced JSON and compare it with the current profile cards.">Check profiles JSON</button><button id="load-importer-profiles" type="button" class="secondary small" aria-description="Replace the current draft cards with the validated profile mapping from the advanced editor.">Load profiles JSON</button><button id="discard-importer-edits" type="button" class="secondary small" aria-description="Restore the advanced JSON from the current profile cards.">Discard advanced edits</button></div>
           </details>
         </details>
+        <details class="importer-editor" id="notification-settings">
+          <summary>Notifications</summary>
+          <p class="help">Send alerts for live jobs in this profile. Failures are sent after retries end or when configuration needs attention.</p>
+          <div class="grid">
+            <label class="check"><input id="notification-success" type="checkbox"> Successful jobs</label>
+            <label class="check"><input id="notification-failure" type="checkbox"> Failed jobs or configuration required</label>
+          </div>
+          <div class="grid">
+            <fieldset>
+              <legend>ntfy</legend>
+              <label class="check"><input id="ntfy-enabled" type="checkbox"> Send to ntfy</label>
+              <label>ntfy topic URL<input id="ntfy-url" type="url" maxlength="2048" autocomplete="off" placeholder="https://ntfy.sh/my-topic"></label>
+              <label>ntfy access token (optional)<input id="ntfy-token" type="password" maxlength="2048" autocomplete="new-password"></label>
+            </fieldset>
+            <fieldset>
+              <legend>Apprise</legend>
+              <label class="check"><input id="apprise-enabled" type="checkbox"> Send to Apprise</label>
+              <label>Apprise API notify URL<input id="apprise-url" type="url" maxlength="2048" autocomplete="off" placeholder="http://apprise:8000/notify/my-config"></label>
+              <label>Apprise username (optional)<input id="apprise-username" maxlength="2048" autocomplete="off"></label>
+              <label>Apprise password (optional)<input id="apprise-password" type="password" maxlength="2048" autocomplete="new-password"></label>
+            </fieldset>
+          </div>
+          <p class="help">Leave saved destination fields blank to keep them. Turn a provider off and save to remove it.</p>
+          <button id="test-notifications" type="button" class="secondary small" disabled>Test saved notifications</button>
+        </details>
         <div class="toolbar"><button aria-description="Save Firefly settings and delivery profiles for the selected connector profile.">Save profile</button><button id="delete-profile" type="button" class="secondary" aria-description="Delete a profile that has no bank connection history.">Delete empty profile</button></div></form>
       </details>
       <section class="panel"><h2>Add or renew a bank</h2><p>Your bank sign-in happens in Plaid Link or the bank website. The account holder must authorize access. Transactions and cached balances are requested; Production connections may incur Plaid charges.</p>
@@ -82,14 +118,6 @@
     </section>
     <section id="view-history" tabindex="-1" aria-label="Activity &amp; results" hidden>
       <div class="toolbar"><button id="refresh-activity" type="button" class="secondary" aria-description="Reload jobs, runs, delivery results, webhook receipts and the rest of the activity history.">Refresh activity</button></div>
-      <details class="panel activity-panel"><summary id="debug-heading">Debug log &amp; state export</summary>
-        <div class="scroll" role="region" aria-labelledby="debug-heading" tabindex="0">
-        <p class="help">Export recent browser actions and a summary of the current editor and service state. Credentials, account identifiers, balances and pasted configuration are excluded.</p>
-        <label>Debug log<textarea id="debug-log" rows="8" readonly spellcheck="false"></textarea></label>
-        <div class="toolbar"><button id="export-debug-state" class="secondary" aria-description="Download a redacted summary of the editor, service state and recent browser actions.">Export state JSON</button><button id="copy-debug-state" class="secondary" aria-description="Copy the redacted editor and service summary to the clipboard.">Copy state</button><button id="download-debug-log" class="secondary" aria-description="Save recent browser actions and outcomes to a text file.">Download debug log</button><button id="copy-debug-log" class="secondary" aria-description="Copy recent browser actions and outcomes to the clipboard.">Copy log</button><button id="clear-debug-log" class="secondary" aria-description="Clear the browser’s current log.">Clear debug log</button></div>
-        <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
-        </div>
-      </details>
       <details class="panel activity-panel" open>
         <summary id="jobs-heading">Jobs</summary>
         <button id="recover" class="secondary" aria-description="Queue a catch-up pull for every enabled bank in this service’s Plaid environment.">Queue recovery sync for all enabled banks</button>
@@ -100,7 +128,10 @@
       <dialog id="job-dialog" aria-labelledby="job-title">
         <div class="job-dialog-heading">
           <h2 id="job-title">Job details</h2>
-          <form method="dialog"><button class="secondary" autofocus>Close</button></form>
+          <div class="job-dialog-actions">
+            <button id="cancel-job" type="button" class="danger" hidden>Cancel job</button>
+            <form method="dialog"><button class="secondary" autofocus>Close</button></form>
+          </div>
         </div>
         <p id="job-context" class="help"></p>
         <p id="job-state" role="status"></p>
@@ -118,7 +149,6 @@
             <ol id="job-events"></ol>
           </div>
         </section>
-        <button id="cancel-job" type="button" class="danger" hidden>Cancel job</button>
       </dialog>
       <details class="panel activity-panel"><summary id="runs-heading">Pull runs</summary><p>Select a run number to see the transactions Plaid returned. For delivery outcomes, check the account results below.</p><div id="runs" class="scroll" role="region" aria-labelledby="runs-heading" tabindex="0"></div></details>
       <dialog id="run-transaction-dialog" aria-labelledby="run-transaction-title">
@@ -139,6 +169,14 @@
       <details class="panel activity-panel"><summary id="reviews-heading">Connections needing reconciliation</summary><p>Modified/removed transactions require checking Firefly. Acknowledge only after reviewing the destination; acknowledgement does not alter financial records.</p><div id="reviews" class="scroll" role="region" aria-labelledby="reviews-heading" tabindex="0"></div></details>
       <details class="panel activity-panel"><summary id="sessions-heading">Link sessions</summary><div id="sessions" class="scroll" role="region" aria-labelledby="sessions-heading" tabindex="0"></div></details>
       <details class="panel activity-panel"><summary id="receipts-heading">Verified webhook receipts</summary><div id="receipts" class="scroll" role="region" aria-labelledby="receipts-heading" tabindex="0"></div></details>
+      <details class="panel activity-panel"><summary id="debug-heading">Debug log &amp; state export</summary>
+        <div class="scroll" role="region" aria-labelledby="debug-heading" tabindex="0">
+        <p class="help">Export recent browser actions and a summary of the current editor and service state. Credentials, account identifiers, balances and pasted configuration are excluded.</p>
+        <label>Debug log<textarea id="debug-log" rows="8" readonly spellcheck="false"></textarea></label>
+        <div class="toolbar"><button id="export-debug-state" class="secondary" aria-description="Download a redacted summary of the editor, service state and recent browser actions.">Export state JSON</button><button id="copy-debug-state" class="secondary" aria-description="Copy the redacted editor and service summary to the clipboard.">Copy state</button><button id="download-debug-log" class="secondary" aria-description="Save recent browser actions and outcomes to a text file.">Download debug log</button><button id="copy-debug-log" class="secondary" aria-description="Copy recent browser actions and outcomes to the clipboard.">Copy log</button><button id="clear-debug-log" class="secondary" aria-description="Clear the browser’s current log.">Clear debug log</button></div>
+        <label id="debug-state-preview" hidden>State JSON<textarea id="debug-state" rows="8" readonly spellcheck="false"></textarea></label>
+        </div>
+      </details>
       <details class="panel activity-panel"><summary id="audit-heading">Administrator audit history</summary><div id="audit" class="scroll" role="region" aria-labelledby="audit-heading" tabindex="0"></div></details>
     </section>
     <section id="view-transfer" hidden>
@@ -159,7 +197,7 @@ docker compose up -d admin webhook worker</pre></details>
         <form id="import-form"><label>Target profile ID<input id="import-profile" required pattern="[A-Za-z0-9_\-]{1,80}"></label><label>Link JSON, encrypted JSON or .env text<textarea id="import-document" rows="8" required spellcheck="false" autocomplete="off"></textarea></label><label>Export password (encrypted JSON only)<input id="import-password" type="password" autocomplete="off"></label><button aria-description="Validate the source and show the proposed mappings, destinations and conflicts before saving.">Preview import</button></form>
         <div id="import-review" hidden><h3>Import preview</h3><pre id="import-review-details"></pre><div id="import-review-banks" class="scroll"></div><div id="import-review-mappings" class="scroll"></div><button id="confirm-import" disabled aria-description="Apply the previewed configuration and check for conflicts again.">Import configuration</button></div>
       </div>
-      <div class="panel"><h2>Export selected profile</h2><p>Explicit export includes bank access tokens. Encrypted JSON can be opened by the existing environment configurator. Keep the password separate from the file.</p>
+      <div class="panel"><h2>Export selected profile</h2><p>Includes linked bank connections and access tokens, Data Importer profiles with their CSV layouts, and Direct Mode Profiles. Keep the password separate from the encrypted export.</p>
         <form id="export-form"><label>Format<select id="export-format"><option value="encrypted">Password-encrypted JSON</option><option value="plain">Plaintext JSON (sensitive)</option></select></label><label>Export password (12+ characters)<input id="export-password" type="password" autocomplete="new-password"></label><button aria-description="Prepare a portable export of the selected profile, including its bank access tokens.">Generate export</button></form>
         <label>Export JSON<textarea id="export-document" rows="8" readonly spellcheck="false"></textarea></label><div class="toolbar"><button id="copy-export" class="secondary" aria-description="Copy the generated profile export to the clipboard.">Copy export</button><button id="download-export" class="secondary" aria-description="Download the generated profile export as a JSON file.">Download export</button><button id="clear-export" class="secondary" aria-description="Clear the generated JSON and export password from the page.">Clear export</button></div>
       </div>
@@ -169,15 +207,31 @@ docker compose up -d admin webhook worker</pre></details>
         <button id="clear-transaction-history" type="button" class="danger">Clear transaction history</button>
       </div>
     </section>
+    <section id="view-settings" class="panel" aria-labelledby="settings-heading" hidden>
+      <h2 id="settings-heading">Settings</h2>
+      <form id="service-settings-form">
+        <div class="grid">
+          <label>Retries per failed job<input id="settings-job-retries" type="number" min="0" max="20" step="1" required>
+            <span class="help">Retries for temporary failures after the first attempt. Use 0 to disable automatic retries.</span></label>
+          <label>Initial retry delay (seconds)<input id="settings-retry-delay" type="number" min="1" max="3600" step="1" required>
+            <span class="help">The delay doubles on subsequent retries, up to about one hour.</span></label>
+          <label>Default history retention (days)<input id="settings-retention" type="number" min="7" max="3650" step="1" required>
+            <span class="help">Prefills the manual Prune history form.</span></label>
+          <label>Dismiss routine notifications after (seconds)<input id="settings-notice-duration" type="number" min="0" max="120" step="1" required>
+            <span class="help">Use 0 to keep cards open until you close them. Errors and active runs stay open.</span></label>
+        </div>
+        <button>Save settings</button>
+      </form>
+    </section>
   </div>
 </main>
-<aside id="run-notice" class="run-notice" aria-label="Run notification" hidden>
+<aside id="run-notice" class="run-notice" aria-label="Notification" hidden>
   <div class="run-notice-content">
-    <p id="run-notice-text"></p>
+    <p id="status" role="status"></p>
     <div id="run-notice-results" role="status"></div>
-    <a href="#view-history">Open Activity &amp; results</a>
+    <a id="run-notice-link" href="#view-history" hidden>Open Activity &amp; results</a>
   </div>
-  <button id="dismiss-run-notice" type="button" class="secondary" aria-label="Dismiss run notification">×</button>
+  <button id="dismiss-run-notice" type="button" class="secondary" aria-label="Close notification">×</button>
 </aside>
 <div id="hover-help" aria-hidden="true" hidden></div>
 </body>

@@ -17,11 +17,12 @@ from urllib.parse import urlsplit
 
 import jwt
 import requests
-from flask import Flask, Response, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 from werkzeug.security import check_password_hash
 
 from direct_profiles import DIRECT_FIELDS, DIRECT_REQUIRED_SOURCES, DIRECT_SOURCES, DIRECT_TAG_FIELDS, check_direct_profiles, missing_direct_profiles
 from export_format import CONNECTION_EXPORT_FIELDS, validate_template
+from notifications import merge_notifications, send_notifications, validate_notifications
 from plaid_firefly import Firefly, SyncError, check_importer_profile, render_mock_importer_csv
 from service_migrate import MigrationConflict, MigrationError
 from service_store import Database, identifier, setting, sqlite_error_detail, token_digest
@@ -35,6 +36,13 @@ class PlaidFailure(Exception):
     def __init__(self, code, request_id="", retryable=False):
         self.code, self.request_id, self.retryable = code, request_id, retryable
         super().__init__(code)
+
+
+def plaid_failure_reference(error):
+    code = error.code if isinstance(error.code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", error.code) else "PLAID_ERROR"
+    request_id = error.request_id
+    reference = f" Plaid request ID: {request_id}." if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id) else ""
+    return f"({code}).{reference}"
 
 
 class PlaidClient:
@@ -129,8 +137,10 @@ def validate_profile(config):
         identifier(name)
         check_importer_profile(profile)
     check_direct_profiles(config.get("direct_profiles", {}))
+    validate_notifications(config.get("notifications", {}))
     for key in config:
-        if key not in {"mode", "firefly_url", "firefly_token", "importer_profiles", "direct_profiles", "dry_run", "import_start_date"}:
+        if key not in {"mode", "firefly_url", "firefly_token", "importer_profiles", "direct_profiles", "dry_run",
+                       "import_start_date", "notifications"}:
             raise ValueError("Unknown profile configuration field.")
     if not isinstance(config.get("dry_run", True), bool):
         raise ValueError("dry_run must be true or false.")
@@ -203,11 +213,30 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": "default-src 'self'; script-src 'self' https://cdn.plaid.com; style-src 'self'; frame-src https://*.plaid.com; connect-src 'self' https://*.plaid.com; img-src 'self' data: https://*.plaid.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"})
+        if reference := g.get("admin_reference"):
+            response.headers["X-Request-ID"] = reference
+            if operation := g.get("connection_operation"):
+                action, key = operation
+                failed = response.status_code >= 400
+                detail = g.get("connection_detail") or ("Request failed." if failed else "Request completed.")
+                LOG.log(logging.WARNING if failed else logging.INFO, "Admin request %s: bank %s, HTTP %d. %s",
+                        reference, action, response.status_code, detail)
+                if failed or action == "disconnect":
+                    event = f"{action}_failed" if failed else action
+                    try:
+                        db.audit(event, f"{key} · {reference} · HTTP {response.status_code} · {detail}", timeout=1)
+                    except sqlite3.Error as error:
+                        LOG.warning("Admin request %s: could not save audit entry. %s", reference, sqlite_error_detail(error))
+            elif response.status_code >= 400:
+                route = request.url_rule.rule if request.url_rule else "unmatched route"
+                LOG.warning("Admin request %s: %s returned HTTP %d.", reference, route, response.status_code)
         return response
 
     @app.before_request
     def authenticate():
         request.admin_session = None
+        if request.method == "POST" and request.path.startswith("/api/"):
+            g.admin_reference = secrets.token_hex(6)
         if request.method not in {"GET", "HEAD"}:
             if request.headers.get("Origin") != origin or not request.is_json:
                 abort(403)
@@ -229,8 +258,10 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def error_response(error):
         from werkzeug.exceptions import HTTPException
         if isinstance(error, HTTPException):
-            return jsonify(error=error.name), error.code
+            return jsonify(error=g.get("connection_detail", error.name)), error.code
         if isinstance(error, PlaidFailure):
+            if g.get("connection_operation"):
+                g.connection_detail = f"Plaid request failed {plaid_failure_reference(error)}"
             return jsonify(error=error.code, request_id=error.request_id), 502
         if isinstance(error, MigrationError):
             return jsonify(error=str(error)), 409 if isinstance(error, MigrationConflict) else 400
@@ -241,7 +272,7 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         # Never log the exception or request: either may contain credentials.
         LOG.error("Admin request failed. %s", sqlite_error_detail(error) if isinstance(error, sqlite3.Error)
                   else "Unexpected application error.")
-        return jsonify(error="Operation failed. Check saved state before retrying; secrets were not logged."), 500
+        return jsonify(error=g.get("connection_detail", "Operation failed. Check saved state before retrying; secrets were not logged.")), 500
 
     def body():
         data = request.get_json()
@@ -389,16 +420,22 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         profile_id = identifier(data["id"])
         name = str(data.get("name", profile_id)).strip()[:120]
         config = data.get("config", {})
-        try:
-            validate_profile(config)
-        except (SyncError, ValueError) as error:
-            return jsonify(error=str(error)), 400
+        if not isinstance(config, dict):
+            raise ValueError("Expected profile settings.")
         renames = data.get("importer_renames", {})
         if not isinstance(renames, dict):
             raise ValueError("Invalid importer profile renames.")
         with db.connect(True) as conn:
             row = conn.execute("SELECT config FROM profiles WHERE id=?", (profile_id,)).fetchone()
             previous = db.decrypt(row["config"]) if row else {}
+            try:
+                if "notifications" in config:
+                    config["notifications"] = merge_notifications(config["notifications"], previous.get("notifications", {}))
+                elif "notifications" in previous:
+                    config["notifications"] = previous["notifications"]
+                validate_profile(config)
+            except (SyncError, ValueError) as error:
+                return jsonify(error=str(error)), 400
             if row and not config.get("firefly_token"):
                 config["firefly_token"] = previous.get("firefly_token", "")
             if "direct_profiles" in previous:
@@ -427,6 +464,16 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             conn.execute("INSERT INTO profiles VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,config=excluded.config", (profile_id, name, db.encrypt(config)))
         db.audit("save_profile", profile_id)
         return jsonify(ok=True)
+
+    @app.post("/api/profiles/<profile_id>/notifications/test")
+    def test_notifications(profile_id):
+        settings = db.profile(identifier(profile_id))["config"].get("notifications", {})
+        results = send_notifications(settings, "Plaid-Firefly test notification",
+                                     "Test message from the Plaid-Firefly connector.")
+        if not results:
+            return jsonify(error="Save an ntfy or Apprise destination first."), 400
+        db.audit("test_notifications", profile_id)
+        return jsonify(results=results)
 
     @app.post("/api/profiles/<profile_id>/firefly-accounts")
     def firefly_accounts(profile_id):
@@ -493,17 +540,29 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         db.audit("configure_accounts", key)
         return jsonify(ok=True, job_id=job)
 
+    def connection_rejection(message, status):
+        g.connection_detail = message
+        return jsonify(error=message), status
+
     @app.post("/api/connections/<key>/action")
     def connection_action(key):
-        connection = db.connection(key)
-        if connection["environment"] != client.environment or connection["status"] == "disconnected":
-            abort(409)
         data = body()
         action = data.get("action")
+        if action in ("sync", "replay", "disconnect", "accounts", "balance", "webhook"):
+            g.connection_operation = (action, identifier(key))
+        connection = db.connection(key)
+        if connection["environment"] != client.environment:
+            g.connection_detail = "This connection belongs to a different Plaid environment."
+            abort(409)
+        if connection["status"] == "disconnected":
+            g.connection_detail = "This connection is already disconnected."
+            if action == "disconnect":
+                return jsonify(ok=True, message=g.connection_detail, reference=g.admin_reference)
+            abort(409)
         if action == "sync":
             job = db.enqueue(key, "manual")
             if job is None:
-                raise ValueError("Enable this connection first.")
+                return connection_rejection("Enable this connection before requesting a sync.", 400)
             return jsonify(job_id=job)
         if action == "replay":
             start = data.get("start_date", "")
@@ -511,28 +570,45 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start) or date.fromisoformat(start) > date.today():
                     raise ValueError
             except (TypeError, ValueError):
-                return jsonify(error="Choose a valid recovery start date through today."), 400
+                return connection_rejection("Choose a valid recovery start date through today.", 400)
             if db.profile(connection["profile"])["config"].get("dry_run", True):
-                return jsonify(error="Set the connector profile to Live before queuing a recovery replay."), 409
+                return connection_rejection("Set the connector profile to Live before queuing a recovery replay.", 409)
             with db.connect(True) as conn:
                 if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state IN ('queued','running')", (key,)).fetchone():
-                    return jsonify(error="Wait for this bank’s active job before queuing a recovery replay."), 409
+                    return connection_rejection("Wait for this bank’s active job before queuing a recovery replay.", 409)
                 job = db.enqueue(key, "replay_from_" + start, conn)
                 if job is None:
-                    return jsonify(error="Enable this connection before queuing a recovery replay."), 409
+                    return connection_rejection("Enable this connection before queuing a recovery replay.", 409)
             db.audit("replay", key)
             return jsonify(job_id=job)
         if action == "disconnect":
+            LOG.info("Admin request %s: disconnect requested.", g.admin_reference)
             # Do not revoke a token while the worker is using it.
+            g.connection_detail = "Could not pause the connection before contacting Plaid."
             with db.connect(True) as conn:
-                if conn.execute("SELECT 1 FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone():
-                    abort(409)
+                running = conn.execute("SELECT id FROM jobs WHERE bank_key=? AND state='running'", (key,)).fetchone()
+                if running:
+                    g.connection_detail = (f"Disconnect is blocked by running job {running['id']}. "
+                                           "Wait for it to finish or cancel it in Activity & results, then try again.")
+                    return jsonify(error=g.connection_detail), 409
                 conn.execute("UPDATE connections SET enabled=0 WHERE key=?", (key,))
                 conn.execute("UPDATE jobs SET state='cancelled' WHERE bank_key=? AND state='queued'", (key,))
-            client.call("/item/remove", {"access_token": connection["access_token"]})
+            g.connection_detail = "Imports are paused. Plaid revocation could not be confirmed. Try Disconnect again."
+            try:
+                client.call("/item/remove", {"access_token": connection["access_token"]}, timeout=30)
+            except PlaidFailure as error:
+                g.connection_detail = ("Imports are paused. Plaid revocation could not be confirmed "
+                                       f"{plaid_failure_reference(error)} Try Disconnect again.")
+                return jsonify(error=g.connection_detail, paused=True), 502
+            except (OSError, ValueError):
+                g.connection_detail = "Imports are paused. Check the Plaid credentials in server settings, then try Disconnect again."
+                return jsonify(error=g.connection_detail, paused=True), 500
+            g.connection_detail = "Plaid accepted the disconnect, but the local update failed. Refresh to check the connection."
             with db.connect() as conn:
-                conn.execute("UPDATE connections SET status='disconnected',token='' WHERE key=?", (key,))
+                conn.execute("UPDATE connections SET status='disconnected',token='',enabled=0 WHERE key=?", (key,))
                 conn.execute("UPDATE batches SET state='cancelled' WHERE bank_key=? AND state='pending'", (key,))
+            g.connection_detail = "Disconnected in Plaid. Connection history was retained."
+            return jsonify(ok=True, message=g.connection_detail, reference=g.admin_reference)
         elif action in {"accounts", "balance", "webhook"}:
             if action == "webhook":
                 url = webhook_url()
@@ -681,8 +757,9 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
                 "accounts_metadata": c["metadata"], **c["config"]})
         db.audit("sensitive_export", profile_id)
         document = dict(format="plaid-firefly-link", version=1, environment=client.environment, profile=profile_id, items=items)
-        if direct_profiles := profile["config"].get("direct_profiles"):
-            document["direct_profiles"] = direct_profiles
+        for field in ("importer_profiles", "direct_profiles"):
+            if definitions := profile["config"].get(field):
+                document[field] = definitions
         if data.get("encrypted", True):
             from service_migrate import encrypt_export
             document = encrypt_export(document, data.get("password", ""))
@@ -713,6 +790,14 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         db.audit("acknowledge_reconciliation", str(ext_id)[:250])
         return jsonify(ok=True)
 
+    @app.post("/api/settings")
+    def save_settings():
+        try:
+            settings = db.update_settings(body())
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(settings=settings)
+
     @app.post("/api/maintenance")
     def maintenance():
         data = body()
@@ -734,11 +819,11 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
                 conn.execute("INSERT INTO audit(at,action,target) VALUES (?,'clear_transaction_history','history')",
                              (time.time(),))
             return jsonify(ok=True)
-        days = int(data.get("history_days", 90))
-        if not 7 <= days <= 3650:
-            raise ValueError("Retention must be 7–3650 days.")
-        before = time.time() - days * 86400
         with db.connect(True) as conn:
+            days = int(data.get("history_days", db.settings(conn)["history_days"]))
+            if not 7 <= days <= 3650:
+                raise ValueError("Retention must be 7–3650 days.")
+            before = time.time() - days * 86400
             conn.execute("DELETE FROM account_runs WHERE run_id IN (SELECT id FROM runs WHERE finished<?)", (before,))
             conn.execute("DELETE FROM runs WHERE finished<?", (before,))
             conn.execute("DELETE FROM link_sessions WHERE expires<?", (before,))

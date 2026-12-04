@@ -51,6 +51,7 @@ ENV_PROFILE_FIELDS = {"MODE": "mode", "DRY_RUN": "dry_run", "FIREFLY_URL": "fire
                       "IMPORTER_PROFILES_JSON": "importer_profiles", "DIRECT_PROFILES_JSON": "direct_profiles"}
 ENV_JSON_FIELDS = {"PLAID_ITEMS_JSON", "IMPORTER_DESTINATIONS_JSON", "IMPORTER_PROFILES_JSON", "DIRECT_PROFILES_JSON"}
 ENV_FIELDS = ENV_PROFILE_FIELDS.keys() | ENV_JSON_FIELDS | {"PLAID_ENV"}
+PROFILE_DEFINITIONS = {"importer_profiles": "Importer profile", "direct_profiles": "Direct mode profile"}
 
 
 class MigrationError(ValueError):
@@ -114,11 +115,10 @@ def import_document(db, data, environment, *, preview=False):
     guided = guided or bool(ENV_PROFILE_FIELDS.keys() & document.keys()) or "IMPORTER_DESTINATIONS_JSON" in document
     document = decrypt_export(document, data.get("password", ""))
     config = dict(data.get("config", {}))
-    if "direct_profiles" in document:
-        config["direct_profiles"] = document["direct_profiles"]
+    config.update({field: document[field] for field in PROFILE_DEFINITIONS if field in document})
     if guided:
         config.update({field: document[key] for key, field in ENV_PROFILE_FIELDS.items() if key in document})
-        for field in ("direct_profiles", "importer_profiles"):
+        for field in PROFILE_DEFINITIONS:
             if isinstance(config.get(field), str):
                 config[field] = json.loads(config[field])
         if isinstance(config.get("dry_run"), str):
@@ -141,7 +141,8 @@ def import_document(db, data, environment, *, preview=False):
     destinations = document.get("IMPORTER_DESTINATIONS_JSON", {})
     if isinstance(destinations, str):
         destinations = json.loads(destinations)
-    if not isinstance(destinations, dict) or not isinstance(items, list) or not (items or guided and (config or destinations)):
+    has_profiles = any(config.get(field) for field in PROFILE_DEFINITIONS)
+    if not isinstance(destinations, dict) or not isinstance(items, list) or not (items or has_profiles or guided and (config or destinations)):
         raise MigrationError("No banks, destinations or profile settings found.")
     destinations = {identifier(key): export_directory(value) for key, value in destinations.items()}
     prepared, seen, item_ids = [], set(), set()
@@ -188,27 +189,22 @@ def import_document(db, data, environment, *, preview=False):
         merged_config = config
         if existing:
             previous = db.decrypt(existing["config"])
-            merged_config = previous
-            all_direct = previous.get("direct_profiles", {})
-            incoming_direct = config.get("direct_profiles", {})
-            conflicts.extend(f"Direct mode profile already exists with different settings: {name}."
-                             for name in sorted(incoming_direct.keys() & all_direct.keys())
-                             if incoming_direct[name] != all_direct[name])
+            merged_config = dict(previous)
+            settings = {key: value for key, value in config.items() if key not in PROFILE_DEFINITIONS}
             if guided:
-                current_importers = previous.get("importer_profiles", {})
-                imported_profiles = config.get("importer_profiles", {})
-                conflicts.extend(f"Importer profile already exists with different settings: {name}."
-                                 for name in imported_profiles.keys() & current_importers.keys()
-                                 if imported_profiles[name] != current_importers[name])
-                for key in sorted(config.keys() - {"importer_profiles", "direct_profiles"}):
-                    if (config[key] or isinstance(config[key], bool)) and key in previous and previous[key] not in (None, "") and previous[key] != config[key]:
+                for key, value in sorted(settings.items()):
+                    if (value or isinstance(value, bool)) and key in previous and previous[key] not in (None, "") and previous[key] != value:
                         conflicts.append(f"The destination profile already has a different {key} setting.")
-                merged_config = {**previous, **{key: value for key, value in config.items() if value != ""},
-                                 "importer_profiles": {**current_importers, **imported_profiles}}
-            elif config.keys() - {"direct_profiles"}:
+                merged_config.update({key: value for key, value in settings.items() if value != ""})
+            elif settings:
                 conflicts.append("Import into a new profile or omit config to retain its settings.")
-            if incoming_direct:
-                merged_config = {**merged_config, "direct_profiles": {**all_direct, **incoming_direct}}
+            for field, label in PROFILE_DEFINITIONS.items():
+                current = previous.get(field, {})
+                incoming = config.get(field, {})
+                conflicts.extend(f"{label} already exists with different settings: {name}."
+                                 for name in sorted(incoming.keys() & current.keys()) if incoming[name] != current[name])
+                if incoming or (guided and field in config):
+                    merged_config[field] = {**current, **incoming}
         for key, item, _, _ in prepared:
             if conn.execute("SELECT 1 FROM connections WHERE key=?", (key,)).fetchone():
                 conflicts.append(f"Bank key already exists: {key}.")

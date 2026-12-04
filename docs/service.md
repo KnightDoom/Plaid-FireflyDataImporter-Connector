@@ -353,6 +353,32 @@ the target name already exists. Direct Firefly tags apply to new transactions.
 Check **Override cursor hash in exports and tags** to edit the hash. The field
 starts with the currently derived hash when no override is saved.
 
+## Notifications
+
+Dashboard alerts and run updates share a notification card. The bell opens
+the latest 30 notifications in the current browser tab. You can dismiss entries
+individually or clear the list. The list survives reloads and clears on sign-out.
+Closing a card leaves its entry in the list.
+
+Open **Profiles & accounts → Notifications** inside a connector profile.
+Enable ntfy, Apprise, or both, and choose which live job outcomes to send.
+Then **Save profile** and select **Test saved notifications**.
+
+- For ntfy, enter a topic URL such as `https://ntfy.sh/my-topic` and an
+  optional access token.
+- For Apprise, enter a notify endpoint on an existing Apprise API server.
+  Use a saved configuration endpoint such as `http://apprise:8000/notify/my-config`
+  or `http://apprise:8000/notify/` with server-side default destinations.
+  Fill in both Basic Auth fields if the endpoint requires authentication.
+
+Notifications include the job and run numbers and the sync and delivery outcomes.
+Failed jobs notify after retries finish. Jobs that need configuration can notify
+immediately. Dry runs and cancellations skip alerts. Delivery is best-effort
+and notification failures appear in the worker log and the job's Run log.
+Destinations and authentication settings are stored in the encrypted profile
+configuration and travel with encrypted configuration and full database
+recovery bundles.
+
 ## Direct mode profiles
 
 To customize direct delivery, open **Direct Mode Profiles** in **Profile &
@@ -414,6 +440,12 @@ audit. Times are stored in UTC and displayed using browser local time.
 Open a section to see its details. The view reloads activity when you open it.
 Use **Refresh activity** to fetch the latest results while keeping your open
 sections and unsaved account mapping edits in place.
+Bank action failures appear in the notification card and in **Administrator
+audit history**. Use the displayed reference to find the corresponding
+entry in `docker compose logs --tail=200 --timestamps admin`. Disconnect
+also records successful revocations. If a running job blocks Disconnect, the
+message includes its job number. If Plaid cannot confirm revocation, imports
+stay paused and the connector keeps the access token so you can retry.
 Each activity section scrolls independently when its results exceed the
 available space. The **Jobs** list shows running jobs first.
 Under **Pull runs**, select a run number to browse the transaction changes Plaid
@@ -458,10 +490,18 @@ cancelled staging data. In-flight runs and pending batches are kept for recovery
 Profiles, bank connections, credentials, sign-in sessions, and export files
 are kept.
 
+**Settings** controls the number of automatic retries for temporary job
+failures and the initial retry delay. Retries are counted after the first
+attempt. The default is seven retries with an initial delay of 15 seconds
+plus jitter. The page also sets the default age for manual history pruning
+and the time before routine notification cards close.
+
 ## Export, backup, restore and password changes
 
-The dashboard can explicitly export bank tokens as plaintext or portable
-password-encrypted JSON. Encrypted JSON uses AES-256-GCM/PBKDF2 and is compatible
+**Export selected profile** includes bank connections and mappings, saved Data
+Importer profiles with their CSV layouts, and Direct Mode Profiles. The
+dashboard can export these as plaintext or password-encrypted JSON.
+Encrypted JSON uses AES-256-GCM/PBKDF2 and is compatible
 with both local HTML tools. Normal operations need no browser token exposure.
 Export files/passwords must be protected; export excludes the Plaid API secret.
 

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -147,6 +148,100 @@ class ServiceTests(unittest.TestCase):
                 Firefly(session, "http://firefly.test", "synthetic-credential").asset_accounts()
         self.assertIn("Firefly account lookup failed (Timeout)", logs.output[0])
         self.assertNotIn("private-detail", logs.output[0])
+
+    def test_notification_destinations_are_private_and_test_sends_to_both_providers(self):
+        profile = "person-one"
+        path = f"/api/profiles/{profile}/notifications/test"
+        settings = {
+            "success": False, "failure": True,
+            "ntfy": {"url": "https://ntfy.test/private-topic", "token": "private-token"},
+            "apprise": {"url": "http://apprise:8000/notify/private-config",
+                        "username": "private-user", "password": "private-password"},
+        }
+        self.assertEqual(self.post("/api/profiles", {"id": profile, "config": {"notifications": settings}}).status_code, 200)
+        response = self.admin.get("/api/state", base_url=BASE)
+        state = response.json["profiles"][0]
+        self.assertEqual(state["notifications"], {"success": False, "failure": True, "providers": ["ntfy", "apprise"]})
+        self.assertNotIn("private-", response.get_data(as_text=True))
+        self.assertEqual(self.app.test_client().post(path, json={}, base_url=BASE, headers={"Origin": BASE}).status_code, 401)
+
+        retained = {"success": False, "failure": True, "ntfy": {}, "apprise": {}}
+        self.assertEqual(self.post("/api/profiles", {"id": profile, "config": {"notifications": retained}}).status_code, 200)
+        self.assertEqual(self.db.profile(profile)["config"]["notifications"], settings)
+        self.assertEqual(self.post("/api/profiles", {"id": profile, "config": {"mode": "direct"}}).status_code, 200)
+        self.assertEqual(self.db.profile(profile)["config"]["notifications"], settings)
+
+        replies = [requests.Timeout("private-endpoint"), nullcontext(Mock(status_code=200))]
+        with patch("notifications.requests.post", side_effect=replies) as send:
+            result = self.post(path, {})
+        self.assertEqual(result.json, {"results": {"ntfy": "request failed (Timeout)", "apprise": "sent"}})
+        ntfy, apprise = send.call_args_list
+        self.assertEqual(ntfy.args, (settings["ntfy"]["url"],))
+        self.assertEqual(ntfy.kwargs["headers"]["Authorization"], "Bearer private-token")
+        self.assertIn(b"Test message", ntfy.kwargs["data"])
+        self.assertEqual(apprise.args, (settings["apprise"]["url"],))
+        self.assertEqual(apprise.kwargs["auth"], ("private-user", "private-password"))
+        self.assertEqual(apprise.kwargs["json"]["type"], "success")
+        self.assertFalse(ntfy.kwargs["allow_redirects"])
+        self.assertFalse(apprise.kwargs["allow_redirects"])
+        self.assertEqual(self.post("/api/profiles", {"id": profile, "config": {"notifications": {}}}).status_code, 200)
+        self.assertEqual(self.post(path, {}).status_code, 400)
+
+    def test_worker_notifies_live_success_and_terminal_failure(self):
+        self.setup_bank()
+        profile_id = "person-one"
+        config = self.db.profile(profile_id)["config"]
+        config["notifications"] = {"success": True, "failure": True,
+                                   "apprise": {"url": "http://apprise:8000/notify/private-config"}}
+        self.assertEqual(self.post("/api/profiles", {"id": profile_id, "config": config}).status_code, 200)
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        with patch("notifications.requests.post", return_value=nullcontext(Mock(status_code=503))) as send:
+            self.assertTrue(worker.run_once())
+            send.assert_called_once()
+            payload = send.call_args.kwargs["json"]
+            self.assertEqual(payload["type"], "success")
+            self.assertIn("Delivery: success", payload["body"])
+            self.assertNotIn("Test merchant", payload["body"])
+            job = self.db.snapshot()["jobs"][0]
+            self.assertEqual(job["state"], "done")
+            detail = self.db.job_detail(job["id"])
+            self.assertTrue(any("apprise notification: HTTP 503" in event["message"] for event in detail["events"]))
+            send.reset_mock()
+            next_job = self.db.enqueue("bank-one", "test_sync_failure")
+            with patch.object(self.plaid, "fetch", side_effect=PlaidFailure("PLAID_UNAVAILABLE", retryable=True)):
+                self.assertTrue(worker.run_once())
+                send.assert_not_called()
+                with self.db.connect(True) as conn:
+                    conn.execute("UPDATE jobs SET available=0, attempts=7 WHERE id=?", (next_job,))
+                self.assertTrue(worker.run_once())
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["json"]["type"], "failure")
+            self.assertEqual(self.db.job_detail(next_job)["job"]["state"], "failed")
+
+    def test_service_settings_control_worker_retries_and_delay(self):
+        self.setup_bank()
+        self.assertEqual(self.db.snapshot()["settings"]["job_retries"], 7)
+        self.assertEqual(self.post("/api/settings", {"job_retries": True}).status_code, 400)
+        self.assertEqual(self.post("/api/settings", {"job_retries": 1, "retry_delay_seconds": 42}).status_code, 200)
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        with patch.object(self.plaid, "fetch", side_effect=PlaidFailure("PLAID_UNAVAILABLE", retryable=True)), \
+                patch("service_worker.random.uniform", return_value=0):
+            started = time.time()
+            self.assertTrue(worker.run_once())
+            job = self.db.snapshot()["jobs"][0]
+            self.assertEqual((job["state"], job["attempts"]), ("queued", 1))
+            self.assertGreaterEqual(job["available"], started + 42)
+            self.assertLessEqual(job["available"], time.time() + 42)
+            with self.db.connect(True) as conn:
+                conn.execute("UPDATE jobs SET available=0 WHERE id=?", (job["id"],))
+            self.assertTrue(worker.run_once())
+            job = self.db.job_detail(job["id"])["job"]
+            self.assertEqual((job["state"], job["attempts"]), ("failed", 2))
+            self.assertEqual(self.post("/api/settings", {"job_retries": 0}).json["settings"]["retry_delay_seconds"], 42)
+            next_job = self.db.enqueue("bank-one", "manual_sync")
+            self.assertTrue(worker.run_once())
+            job = self.db.job_detail(next_job)["job"]
+            self.assertEqual((job["state"], job["attempts"]), ("failed", 1))
 
     def test_unverified_firefly_response_logs_failure_without_response_values(self):
         session = Mock()
@@ -618,7 +713,7 @@ class ServiceTests(unittest.TestCase):
                               "posted-%TRANSACTION_DATE%", "%AUTHORIZED_DATE%", "%TRANSACTION_ID%"],
         }}
         config = {"mode": "direct", "dry_run": False, "firefly_url": "http://firefly.test",
-                  "firefly_token": "synthetic-token", "direct_profiles": direct}
+                  "firefly_token": "synthetic-token", "importer_profiles": IMPORTER, "direct_profiles": direct}
         profile = {"id": "person-one", "config": config}
         self.assertEqual(self.post("/api/profiles", {**profile, "config": {**config,
             "direct_profiles": {"bad": {"fields": {"amount": "name"}}}}}).status_code, 400)
@@ -677,10 +772,12 @@ class ServiceTests(unittest.TestCase):
         other = Database(self.root / "direct-transfer.db", Fernet.generate_key().decode())
         request = {"profile": "restored", "document": document}
         preview = import_document(other, request, "sandbox", preview=True)
+        self.assertEqual(preview["importer_profiles"], ["standard"])
         self.assertEqual(preview["direct_profiles"], ["everyday"])
         self.assertEqual(preview["banks"][0]["account_mappings"][0]["direct_profile"], "everyday")
         self.assertEqual(import_document(other, request, "sandbox"), 1)
         self.assertEqual(other.profile("restored")["config"]["direct_profiles"], direct)
+        self.assertEqual(other.profile("restored")["config"]["importer_profiles"], IMPORTER)
         self.assertEqual(other.connection("bank-one")["config"]["accounts"]["checking"], account)
 
     def test_direct_profile_requires_ordered_sources_and_keeps_incomplete_batch_for_retry(self):
@@ -968,6 +1065,7 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn("synthetic-access-token", exported.get_data(as_text=True))
         document = decrypt_export(exported.json, "synthetic export password")
         self.assertEqual(document["items"][0]["access_token"], "synthetic-access-token")
+        self.assertEqual(document["importer_profiles"], IMPORTER)
         with self.assertRaises(ValueError):
             decrypt_export(exported.json, "wrong")
         other = Database(self.root / "other.db", Fernet.generate_key().decode())
@@ -979,8 +1077,29 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(store.cursor("bank-one"), "saved-legacy-cursor")
             self.assertEqual(store.seen("plaid:bank-one:historic")[1], "imported")
         self.assertEqual(other.connection("bank-one")["profile"], "person-two")
+        self.assertEqual(other.profile("person-two")["config"]["importer_profiles"], IMPORTER)
         with self.assertRaises(InvalidToken):
             Database(other.path, Fernet.generate_key().decode())
+
+    def test_selected_profile_without_banks_merges_importer_definitions_and_rejects_conflicts(self):
+        self.assertEqual(self.post("/api/profiles", {"id": "layouts", "config": {"importer_profiles": IMPORTER}}).status_code, 200)
+        export = self.post("/api/export", {"profile": "layouts", "encrypted": False})
+        self.assertEqual(export.status_code, 200)
+        self.assertEqual(export.json["items"], [])
+        other = {"existing": IMPORTER["standard"]}
+        profile = {"id": "target", "config": {"importer_profiles": other, "dry_run": False}}
+        self.assertEqual(self.post("/api/profiles", profile).status_code, 200)
+        request = {"profile": "target", "document": export.json}
+        self.assertEqual(self.post("/api/import/preview", request).json["importer_profiles"], ["standard"])
+        self.assertEqual(self.post("/api/import", request).json, {"imported": 0})
+        expected = {"importer_profiles": {**other, **IMPORTER}, "dry_run": False}
+        self.assertEqual(self.db.profile("target")["config"], expected)
+        conflicting = dict(IMPORTER["standard"], csv={**IMPORTER["standard"]["csv"], "delimiter": ";"})
+        request["document"] = {**export.json, "importer_profiles": {"standard": conflicting}}
+        preview = self.post("/api/import/preview", request)
+        self.assertEqual(preview.json["conflicts"], ["Importer profile already exists with different settings: standard."])
+        self.assertEqual(self.post("/api/import", request).status_code, 409)
+        self.assertEqual(self.db.profile("target")["config"], expected)
 
     def test_env_import_preview_redacts_credentials_and_rechecks_conflicts(self):
         export_root = self.root / "exports"
@@ -1069,11 +1188,45 @@ class ServiceTests(unittest.TestCase):
 
     def test_disconnect_revokes_and_cancels_without_removing_history(self):
         self.setup_bank()
-        self.assertEqual(self.post("/api/connections/bank-one/action", {"action": "disconnect"}).status_code, 200)
+        path = "/api/connections/bank-one/action"
+        response = self.post(path, {"action": "disconnect"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["reference"], response.headers["X-Request-ID"])
         self.assertEqual(self.db.connection("bank-one")["status"], "disconnected")
         self.assertEqual(self.db.connection("bank-one")["access_token"], "")
         self.assertEqual(self.db.snapshot()["jobs"][0]["state"], "cancelled")
         self.assertTrue(any(path == "/item/remove" for path, _ in self.plaid.calls))
+        count = len(self.plaid.calls)
+        self.assertIn("already disconnected", self.post(path, {"action": "disconnect"}).json["message"])
+        self.assertEqual(len(self.plaid.calls), count)
+
+    def test_disconnect_reports_running_job_and_unconfirmed_plaid_revocation(self):
+        self.setup_bank()
+        job = self.db.claim()
+        path = "/api/connections/bank-one/action"
+        with self.assertLogs("connector.api", level="WARNING") as blocked_logs:
+            blocked = self.post(path, {"action": "disconnect"})
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn(f"running job {job['id']}", blocked.json["error"])
+        self.assertIn(blocked.headers["X-Request-ID"], blocked_logs.output[0])
+        self.assertTrue(self.db.connection("bank-one")["enabled"])
+        self.assertFalse(any(path == "/item/remove" for path, _ in self.plaid.calls))
+        with self.db.connect(True) as conn:
+            conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job["id"],))
+        with patch.object(self.plaid, "call", side_effect=PlaidFailure("PLAID_UNAVAILABLE", "plaid-request-test")), \
+                self.assertLogs("connector.api", level="WARNING") as plaid_logs:
+            failed = self.post(path, {"action": "disconnect"})
+        self.assertEqual(failed.status_code, 502)
+        self.assertTrue(failed.json["paused"])
+        self.assertIn("Plaid request ID: plaid-request-test", failed.json["error"])
+        self.assertFalse(self.db.connection("bank-one")["enabled"])
+        self.assertEqual(self.db.connection("bank-one")["access_token"], "synthetic-access-token")
+        self.assertIn(failed.headers["X-Request-ID"], plaid_logs.output[0])
+        self.assertNotIn("synthetic-access-token", "".join(plaid_logs.output))
+        failed_entries = [row["target"] for row in self.db.snapshot()["audit"] if row["action"] == "disconnect_failed"]
+        self.assertEqual(len(failed_entries), 2)
+        self.assertIn(failed.headers["X-Request-ID"], failed_entries[0])
+        self.assertIn(blocked.headers["X-Request-ID"], failed_entries[1])
 
 
 class PaginationTests(unittest.TestCase):

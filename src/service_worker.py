@@ -16,6 +16,7 @@ import requests
 
 from direct_profiles import DIRECT_SOURCE_ERRORS
 from export_format import DEFAULT_FILENAME, account_folder, csv_import_tag, export_filename, firefly_tags, template_values
+from notifications import send_notifications
 from plaid_firefly import BalanceHistoryExporter, CsvExporter, DeliveryError, DirectSourceError, Firefly, Store, SyncError, external_id, process_item
 from service_api import HOSTS, PlaidClient, PlaidFailure, account_metadata
 from service_store import Database, JobCancelled, setting, sqlite_error_detail
@@ -102,6 +103,7 @@ class Worker:
         error_code, request_id, retryable, status = "", "", False, "success"
         sync_status = delivery_status = "not_run"
         retry_scheduled = False
+        profile = {}
 
         def report(message, *, level=logging.INFO):
             self.record_progress(run_id, message, level=level)
@@ -237,10 +239,11 @@ class Worker:
                 conn.execute("""UPDATE runs SET finished=?,status=?,error_code=?,request_id=?,sync_status=?,delivery_status=?
                     WHERE id=? AND status='running'""", (time.time(), status, error_code, request_id, sync_status, delivery_status, run_id))
                 if active:
+                    settings = self.db.settings(conn) if retryable else {}
                     if status == "cancelled":
                         self.db.finish_cancelled_job(conn, active)
-                    elif retryable and job["attempts"] < 8:
-                        delay = min(3600, 15 * 2 ** (job["attempts"] - 1)) + random.uniform(0, 10)
+                    elif retryable and job["attempts"] <= settings["job_retries"]:
+                        delay = min(3600, settings["retry_delay_seconds"] * 2 ** (job["attempts"] - 1)) + random.uniform(0, 10)
                         conn.execute("UPDATE jobs SET state='queued',available=?,last_error=?,lease_token=NULL WHERE id=?", (time.time() + delay, error_code, job["id"]))
                         retry_scheduled = True
                     else:
@@ -254,6 +257,17 @@ class Worker:
             LOG.log(level, "Finished job %d (run %d) with status %s in %.1fs. Sync: %s. Delivery: %s.%s%s",
                     job["id"], run_id, status if active else "lease_lost",
                     time.time() - started, sync_status, delivery_status, code, retry)
+        if active and not retry_scheduled and not profile.get("dry_run", True):
+            settings = profile.get("notifications", {})
+            success = status == "success"
+            failure = status in {"failed", "awaiting_configuration"}
+            if (success and settings.get("success")) or (failure and settings.get("failure")):
+                title = "Plaid-Firefly job succeeded" if success else "Plaid-Firefly job needs attention"
+                message = (f"Job {job['id']} (run {run_id}): {status.replace('_', ' ')}. "
+                           f"Sync: {sync_status.replace('_', ' ')}. Delivery: {delivery_status.replace('_', ' ')}.")
+                for provider, outcome in send_notifications(settings, title, message, success=success).items():
+                    report(f"{provider} notification: {outcome}.",
+                           level=logging.INFO if outcome == "sent" else logging.WARNING)
         return True
 
     def export_destination(self, connection, run_id):

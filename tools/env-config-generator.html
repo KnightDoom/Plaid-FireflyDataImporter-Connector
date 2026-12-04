@@ -440,8 +440,15 @@
     } catch (_) { throw new Error("Cannot decrypt export. Check the password and make sure the complete JSON was pasted."); }
   }
   function normalize(document) {
-    if (!document || document.format !== FORMAT || document.version !== 1 || !["sandbox", "production"].includes(document.environment) || !Array.isArray(document.items) || !document.items.length)
-      throw new Error("Expected a version 1 Plaid Link JSON export with at least one bank.");
+    if (!document || document.format !== FORMAT || document.version !== 1 || !["sandbox", "production"].includes(document.environment) || !Array.isArray(document.items))
+      throw new Error("Expected a version 1 Plaid Link JSON export.");
+    const {direct_profiles, importer_profiles} = document;
+    for (const [profiles, label] of [[direct_profiles, "Direct mode"], [importer_profiles, "Data Importer"]]) {
+      if (profiles !== undefined && (!profiles || typeof profiles !== "object" || Array.isArray(profiles)))
+        throw new Error(`${label} profiles must be a JSON object.`);
+    }
+    if (!document.items.length && !Object.keys(direct_profiles || {}).length && !Object.keys(importer_profiles || {}).length)
+      throw new Error("The export contains no banks or delivery profiles.");
     const keys = new Set();
     const items = document.items.map(item => {
       if (!item || !/^[A-Za-z0-9_-]{1,80}$/.test(item.key) || keys.has(item.key) || typeof item.access_token !== "string" || !item.access_token)
@@ -459,10 +466,7 @@
       for (const [id, mapping] of Object.entries(mappings)) if (!ignored.includes(id) && !Object.prototype.hasOwnProperty.call(accounts, id)) accounts[id] = mapping;
       return {...item, accounts, ignore_accounts:ignored};
     });
-    const direct_profiles = document.direct_profiles;
-    if (direct_profiles !== undefined && (!direct_profiles || typeof direct_profiles !== "object" || Array.isArray(direct_profiles)))
-      throw new Error("Direct mode profiles must be a JSON object.");
-    return {environment:document.environment, items, direct_profiles};
+    return {environment:document.environment, items, direct_profiles, importer_profiles};
   }
   async function read(source, password) {
     if (source.length > 8000000) throw new Error("Export is too large.");
@@ -1165,14 +1169,15 @@
           if (ignored.length) item.ignore_accounts = ignored;
           items.push(item);
         });
-        if (!items.length) throw new Error("Add at least one bank.");
         return { items, destinations };
       }
 
-      function collectProfiles() {
-        const profiles = {};
+      function collectProfiles(required) {
+        const profiles = Object.create(null);
         const seen = new Set();
-        document.querySelectorAll(".profile-card").forEach((card, index) => {
+        const cards = [...profileList.querySelectorAll(".profile-card")]
+          .filter(card => required || text(card, "[data-importer-config]"));
+        cards.forEach((card, index) => {
           const name = text(card, "[data-profile-name]");
           if (!name) throw new Error(`Profile ${index + 1}: profile name is required.`);
           if (seen.has(name)) throw new Error(`Profile ${index + 1}: profile name ${name} is duplicated.`);
@@ -1222,7 +1227,7 @@
           };
           seen.add(name);
         });
-        if (!Object.keys(profiles).length) throw new Error("Add at least one importer profile.");
+        if (required && !seen.size) throw new Error("Add at least one importer profile.");
         return profiles;
       }
 
@@ -1262,6 +1267,34 @@
           throw new Error("DIRECT_PROFILES_JSON must be a profile mapping object.");
         }
         return profiles;
+      }
+
+      function loadImporterProfiles(profiles) {
+        if (!profiles || Array.isArray(profiles) || typeof profiles !== "object") {
+          throw new Error("IMPORTER_PROFILES_JSON must be a profile mapping object.");
+        }
+        const knownCsvKeys = new Set(["date_format", "delimiter", "encoding", "decimal_separator", "thousands_separator", "amount_sign", "line_ending", "include_header", "columns"]);
+        const values = Object.entries(profiles).map(([name, profile]) => {
+          const csv = profile.csv || {};
+          return {
+            name,
+            dateFormat: csv.date_format,
+            delimiter: csv.delimiter,
+            encoding: csv.encoding,
+            decimal: csv.decimal_separator,
+            thousands: csv.thousands_separator,
+            amountSign: csv.amount_sign,
+            lineEnding: csv.line_ending,
+            includeHeader: csv.include_header,
+            importerConfig: JSON.stringify(profile.importer_config || {}, null, 2),
+            columns: csv.columns || [],
+            csvExtras: Object.fromEntries(Object.entries(csv).filter(([key]) => !knownCsvKeys.has(key))),
+            profileExtras: Object.fromEntries(Object.entries(profile).filter(([key]) => key !== "importer_config" && key !== "csv"))
+          };
+        });
+        profileList.replaceChildren();
+        values.forEach(addProfile);
+        refreshProfileOptions();
       }
 
       function loadExisting() {
@@ -1325,31 +1358,7 @@
           }
 
           if (existingProfiles !== null) {
-            if (!existingProfiles || Array.isArray(existingProfiles) || typeof existingProfiles !== "object") {
-              throw new Error("IMPORTER_PROFILES_JSON must be a profile mapping object.");
-            }
-            profileList.innerHTML = "";
-            Object.entries(existingProfiles).forEach(([name, profile]) => {
-              const csv = profile.csv || {};
-              const knownCsvKeys = new Set(["date_format", "delimiter", "encoding", "decimal_separator", "thousands_separator", "amount_sign", "line_ending", "include_header", "columns"]);
-              const csvExtras = Object.fromEntries(Object.entries(csv).filter(([key]) => !knownCsvKeys.has(key)));
-              const profileExtras = Object.fromEntries(Object.entries(profile).filter(([key]) => key !== "importer_config" && key !== "csv"));
-              addProfile({
-                name,
-                dateFormat: csv.date_format,
-                delimiter: csv.delimiter,
-                encoding: csv.encoding,
-                decimal: csv.decimal_separator,
-                thousands: csv.thousands_separator,
-                amountSign: csv.amount_sign,
-                lineEnding: csv.line_ending,
-                includeHeader: csv.include_header,
-                importerConfig: JSON.stringify(profile.importer_config || {}, null, 2),
-                columns: csv.columns || [],
-                csvExtras,
-                profileExtras
-              });
-            });
+            loadImporterProfiles(existingProfiles);
           }
           loadStatus.textContent = "Existing configuration loaded. Review the fields, then generate the updated .env block.";
           showToast("success", "Configuration loaded successfully.");
@@ -1427,7 +1436,10 @@
           if (document.getElementById("include-legacy").checked) {
             const directProfiles = readDirectProfiles() || {};
             const banks = collectBanks(directProfiles);
-            const profiles = runtime.MODE === "importer" ? collectProfiles() : {};
+            const profiles = collectProfiles(runtime.MODE === "importer");
+            if (!banks.items.length && !Object.keys(profiles).length && !Object.keys(directProfiles).length) {
+              throw new Error("Add a bank or a delivery profile.");
+            }
             outputLines.push("", "# Legacy one-shot sync or one-time migration only",
               `PLAID_ITEMS_JSON=${JSON.stringify({ items: banks.items })}`,
               ...["FIREFLY_URL", "FIREFLY_TOKEN", "MODE", "DRY_RUN", "LOG_LEVEL",
@@ -1626,6 +1638,9 @@
               currency: mapping.currency, profile: mapping.importer_profile,
               directProfile: mapping.direct_profile, alias: (item.account_aliases || {})[id]}))
           }));
+          if (imported.importer_profiles) {
+            loadImporterProfiles(imported.importer_profiles);
+          }
           bankList.replaceChildren();
           banks.forEach(bank => addBank(bank));
           if (imported.direct_profiles) {
@@ -1635,9 +1650,9 @@
           loadRuntimeSettings({PLAID_ENV: imported.environment});
           document.getElementById("link-export-password").value = "";
           document.getElementById("link-export-input").value = "";
-          document.getElementById("load-status").textContent = "Bank export imported. Review Firefly account IDs, currencies, destinations and importer profiles, then generate your .env.";
-          showToast("success", "Plaid Link accounts imported.");
-          addLog("INFO", "Plaid Link export imported into bank and account fields.");
+          document.getElementById("load-status").textContent = "Profile export imported. Review delivery profiles and bank settings, then generate your .env.";
+          showToast("success", "Profile export imported.");
+          addLog("INFO", "Profile export loaded into the configuration form.");
         } catch (error) {
           // Never include pasted data or decrypted values in diagnostic logs.
           document.getElementById("load-status").textContent = error.message;

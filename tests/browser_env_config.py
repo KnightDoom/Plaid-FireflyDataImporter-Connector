@@ -79,5 +79,35 @@ with sync_playwright() as playwright:
     assert 'authentik_client_secret: "synthetic-oidc-secret"' in admin_secret
     assert "admin_password_hash: REPLACE_WITH_WERKZEUG_PASSWORD_HASH" in admin_secret
     assert "plaid_secret:" not in admin_secret
+
+    importer_config = {"version": 3, "flow": "file", "content_type": "csv", "default_account": 12,
+                       "roles": ["date_transaction", "amount", "external-id"], "do_mapping": [False] * 3}
+    columns = [{"header": "Date", "field": "date"}, {"header": "Amount", "field": "amount"},
+               {"header": "Reference", "field": "external_id"}]
+    portable = {"format": "plaid-firefly-link", "version": 1, "environment": "sandbox",
+                "items": [{"key": "imported-bank", "access_token": "synthetic-access-token",
+                           "accounts_metadata": [{"account_id": "checking", "name": "Checking"}],
+                           "accounts": {"checking": {"firefly_account_id": 12, "currency": "CAD",
+                                                     "importer_profile": "statement", "direct_profile": "everyday"}}}],
+                "importer_profiles": {"statement": {"importer_config": importer_config,
+                                                     "csv": {"delimiter": ";", "columns": columns}}},
+                "direct_profiles": {"everyday": {"fields": {"description": "name"}}}}
+    page.locator("#link-export-input").fill(json.dumps(portable))
+    page.locator("#import-link-export").click()
+    assert page.locator(".profile-card [data-profile-name]").input_value() == "statement"
+    assert page.locator("[data-profile-select]").input_value() == "statement"
+    page.locator("#generate").click()
+    portable_output = page.locator("#env-output").input_value()
+    generated = json.loads(value(portable_output, "IMPORTER_PROFILES_JSON"))["statement"]
+    assert generated["importer_config"] == importer_config
+    assert generated["csv"]["columns"] == columns
+    assert generated["csv"]["delimiter"] == ";"
+    assert json.loads(value(portable_output, "DIRECT_PROFILES_JSON")) == portable["direct_profiles"]
+    page.locator("#link-export-input").fill(json.dumps({**portable, "items": []}))
+    page.locator("#import-link-export").click()
+    page.locator("#generate").click()
+    profiles_only = page.locator("#env-output").input_value()
+    assert json.loads(value(profiles_only, "PLAID_ITEMS_JSON")) == {"items": []}
+    assert json.loads(value(profiles_only, "IMPORTER_PROFILES_JSON"))["statement"] == generated
     browser.close()
 print("PASS: .env round trip, optional legacy JSON, and separated Kubernetes ConfigMap/Secrets")
