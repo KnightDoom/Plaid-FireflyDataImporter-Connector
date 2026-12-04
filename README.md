@@ -170,6 +170,10 @@ the workflow appends `.1`, `.2`, and so on. For example: `2026.46.3`, then
 Published images receive both the calendar version and an immutable
 `sha-<commit>` tag. Release builds also update `latest`; pin the SHA tag or
 digest in scheduled deployments when reproducibility matters.
+After the image is published, the workflow creates a GitHub release at
+`/releases/tag/<version>`. Its notes include a copyable
+`docker pull ghcr.io/<owner>/<repository>:<version>@sha256:<digest>` command
+using the digest of the published multi-platform image.
 
 ## Deployment scope
 

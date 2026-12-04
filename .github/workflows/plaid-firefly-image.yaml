@@ -106,6 +106,8 @@ jobs:
   image:
     needs: [tests, version]
     runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
       - uses: docker/setup-qemu-action@v4
@@ -127,6 +129,7 @@ jobs:
             type=raw,value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.version != '' }}
             type=raw,value=latest,enable=${{ github.event_name != 'pull_request' }}
       - name: Build and publish
+        id: publish
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -137,3 +140,36 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    if: github.event_name != 'pull_request'
+    needs: [version, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the tagged GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$VERSION" || ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Expected a release version and a published image digest." >&2
+            exit 1
+          fi
+
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if ! gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            {
+              printf '%s\n' '## Container image' '' '```sh'
+              printf 'docker pull %s:%s@%s\n' "$image" "$VERSION" "$DIGEST"
+              printf '%s\n' '```'
+            } | gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$VERSION" --notes-file -
+          fi
+
+          printf '[Release %s](%s/%s/releases/tag/%s)\n' \
+            "$VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
