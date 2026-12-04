@@ -399,7 +399,9 @@ function showLogin() {
   state = null; $("profile-token").value = ""; $("export-document").value = "";
   editNotifications();
   $("import-password").value = ""; $("import-document").value = "";
-  for (const id of ["banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select","importer-profile-list","direct-profile-list"]) $(id).replaceChildren();
+  for (const id of ["banks","deleted-banks","runs","account-runs","sessions","jobs","receipts","audit","reviews","profile-select","importer-profile-list","direct-profile-list"]) $(id).replaceChildren();
+  $("deleted-bank-connections").hidden = true;
+  $("deleted-bank-connections").open = false;
   for (const id of ["profile-id","profile-name","profile-url","profile-start","profile-importers","export-password","recovery-input","recovery-password","recovery-import-password"]) $(id).value = "";
   debugLog.length = 0; renderDebugLog();
   fireflyAccounts = null; clearImportReview(); $("debug-state").value = ""; $("debug-state-preview").hidden = true;
@@ -989,10 +991,13 @@ function refreshActivity() {
   });
 }
 function renderBanks() {
-  if ($("banks").contains(helpTrigger)) hideHelp();
-  $("banks").replaceChildren();
+  const bankList = $("banks"), deletedBankList = $("deleted-banks"), deletedSection = $("deleted-bank-connections");
+  if (bankList.contains(helpTrigger) || deletedBankList.contains(helpTrigger)) hideHelp();
+  bankList.replaceChildren();
+  deletedBankList.replaceChildren();
+  if (deletedSection.dataset.profile !== selected) deletedSection.open = false;
+  deletedSection.dataset.profile = selected;
   const banks = state.connections.filter(c => c.profile === selected);
-  if (!banks.length) { $("banks").textContent = "No bank connections in this profile."; return; }
   for (const bank of banks) {
     const section = document.createElement("article"); section.className = "bank"; section.dataset.bank = bank.key;
     const profile = state.profiles.find(p => p.id === selected);
@@ -1032,10 +1037,16 @@ function renderBanks() {
       }).join("")}</tbody></table></div><div class="toolbar" data-actions></div>`;
     identifyFormFields(section, "bank-settings");
     const toolbar = section.querySelector("[data-actions]");
+    if (bank.status === "disconnected") {
+      toolbar.remove();
+      section.querySelector("[data-replay]").remove();
+      for (const field of section.querySelectorAll("input, select, textarea")) field.disabled = true;
+      deletedBankList.append(section);
+      continue;
+    }
     function button(label, help, fn, danger = false) {
       const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.className = danger ? "danger" : "secondary";
       b.setAttribute("aria-description", help);
-      b.disabled = bank.status === "disconnected";
       b.onclick = () => action(b, fn);
       toolbar.append(b);
     }
@@ -1044,7 +1055,6 @@ function renderBanks() {
     const overrideField = section.querySelector("[data-cursor-override]");
     overrideCheckbox.onchange = () => { section.querySelector("[data-cursor-override-field]").hidden = !overrideCheckbox.checked; };
     const replayButton = section.querySelector("[data-replay]");
-    replayButton.disabled = bank.status === "disconnected";
     replayButton.onclick = () => action(replayButton, async () => {
       const start = section.querySelector("[data-replay-start]").value;
       if (!start) throw Error("Choose a recovery start date.");
@@ -1113,10 +1123,12 @@ function renderBanks() {
       }
       const message = messageWithReference(result.message || "Disconnected in Plaid.", result.reference);
       const refreshed = await refresh().catch(() => false);
-      status(refreshed ? message : `${message} Refresh the dashboard to see the updated state.`);
+      status(refreshed ? `${message} See Deleted bank connections.` : `${message} Refresh the dashboard to see the updated state.`);
     }, true);
-    $("banks").append(section);
+    bankList.append(section);
   }
+  deletedSection.hidden = !deletedBankList.childElementCount;
+  if (!bankList.childElementCount) bankList.textContent = "No active bank connections in this profile.";
   renderFireflyPickers(fireflyAccounts?.profile === selected ? fireflyAccounts.accounts : []);
 }
 function renderFireflyPickers(accounts) {

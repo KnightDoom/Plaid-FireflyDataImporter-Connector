@@ -115,6 +115,11 @@
         <div class="toolbar"><button id="prepare-link" aria-description="Request a Plaid Link session using the selected bank, country and history settings.">Prepare Link</button><button id="open-link" type="button" disabled aria-description="Open the prepared Plaid window to authorize or renew a bank connection.">Add / renew bank account</button><button id="cancel-link" type="button" class="secondary" aria-description="End the pending Plaid Link session on this tab.">Close prepared session</button><button id="retry-link" type="button" class="secondary" hidden aria-description="Retry saving the last authorization from this tab.">Retry saving Link result</button></div></form>
       </section>
       <section class="panel"><h2>Accounts &amp; mappings</h2><p class="help">Save the profile’s Firefly URL and API token to load asset accounts. You can also enter Firefly account IDs manually.</p><button id="load-firefly-accounts" type="button" class="secondary" aria-description="Load asset accounts using the profile’s saved Firefly URL and token.">Load Firefly accounts</button><p class="help">Save mappings to resume queued work. Disabling a connection pauses imports but does not revoke it or stop Plaid billing. Disconnect to revoke access. Live balance refresh is separately billed and can be slow.</p><div id="banks"></div></section>
+      <details class="panel" id="deleted-bank-connections" hidden>
+        <summary>Deleted bank connections</summary>
+        <p class="help">Review saved details for disconnected banks.</p>
+        <div id="deleted-banks"></div>
+      </details>
     </section>
     <section id="view-history" tabindex="-1" aria-label="Activity &amp; results" hidden>
       <div class="toolbar"><button id="refresh-activity" type="button" class="secondary" aria-description="Reload jobs, runs, delivery results, webhook receipts and the rest of the activity history.">Refresh activity</button></div>

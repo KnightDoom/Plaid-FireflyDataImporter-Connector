@@ -634,10 +634,21 @@ def main():
                 expect(page.locator("#audit")).to_contain_text("disconnect_failed")
                 expect(page.locator("#audit")).to_contain_text("test-disconnect-request")
                 page.get_by_role("button", name="Profiles & accounts", exact=True).click()
+                expect(page.locator('#banks [data-bank="second-bank"]')).to_be_visible()
+                deleted = page.locator("#deleted-bank-connections")
+                expect(deleted).to_be_hidden()
                 page.once("dialog", lambda dialog: dialog.accept())
                 disconnect.click()
                 expect(feedback).to_contain_text("Disconnected in Plaid")
-                expect(disconnect).to_be_disabled()
+                expect(page.locator('#banks [data-bank="second-bank"]')).to_have_count(0)
+                expect(deleted).to_be_visible()
+                expect(deleted.locator("#deleted-banks")).to_be_hidden()
+                deleted.get_by_text("Deleted bank connections", exact=True).click()
+                archived = deleted.locator('[data-bank="second-bank"]')
+                expect(archived).to_be_visible()
+                expect(archived).to_contain_text("Checking")
+                expect(archived.get_by_label("Firefly account ID", exact=True)).to_be_disabled()
+                expect(disconnect).to_have_count(0)
                 page.get_by_role("button", name="Import, export & maintenance", exact=True).click()
                 dismiss_notice = page.get_by_role("button", name="Close notification")
                 if dismiss_notice.is_visible():
@@ -682,6 +693,7 @@ def main():
                 page.locator("#logout").click()
                 expect(page.locator("#login-panel")).to_be_visible()
                 assert page.locator("#banks").inner_text() == ""
+                assert page.locator("#deleted-banks").inner_text() == ""
                 assert page.locator("#profile-importers").input_value() == ""
                 assert page.locator(".importer-card").count() == 0
                 assert page.locator("#debug-log").input_value() == ""
