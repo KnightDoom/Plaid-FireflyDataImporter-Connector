@@ -390,8 +390,12 @@ require at least one Plaid source for **Description** and **Transaction date**.
 The worker tries those sources in order. If a transaction is still missing a
 description or valid date, its reference appears in **Account delivery results**
 and the batch stays pending. Add a fallback and sync again to retry the batch.
-**Notes** adds a labeled line for each populated
-source in the order shown. **Omit counterparty** leaves the optional withdrawal
+**Notes** adds a labeled line for each populated source in the order shown.
+Select **Cached balance at import** under **Notes** to include the account's
+cached current balance, currency when available, and the UTC time the worker
+retrieved it from Plaid. New transactions for that account share the snapshot
+for the run. The line is omitted when Plaid provides no current balance.
+**Omit counterparty** leaves the optional withdrawal
 destination or deposit source out of the request. Firefly may assign its cash
 account for that side.
 
@@ -440,7 +444,7 @@ audit. Times are stored in UTC and displayed using browser local time.
 Open a section to see its details. The view reloads activity when you open it.
 Use **Refresh activity** to fetch the latest results while keeping your open
 sections and unsaved account mapping edits in place.
-Bank action failures appear in the notification card and in **Administrator
+Bank action and Prepare Link failures appear in the notification card and in **Administrator
 audit history**. Use the displayed reference to find the corresponding
 entry in `docker compose logs --tail=200 --timestamps admin`. Disconnect
 also records successful revocations. If a running job blocks Disconnect, the

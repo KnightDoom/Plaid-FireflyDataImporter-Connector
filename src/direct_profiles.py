@@ -20,6 +20,8 @@ DIRECT_SOURCES = {
     },
     "date": {"date": "Posted date", "authorized_date": "Authorized date"},
 }
+CACHED_BALANCE_SOURCE = "cached_balance_at_import"
+DIRECT_SOURCES["notes"] = {**DIRECT_SOURCES["text"], CACHED_BALANCE_SOURCE: "Cached balance at import"}
 
 # Firefly field, UI label, compatible sources, and built-in source.
 DIRECT_FIELDS = (
@@ -29,7 +31,7 @@ DIRECT_FIELDS = (
     ("book_date", "Book date", "date", ""),
     ("process_date", "Process date", "date", ""),
     ("category_name", "Category name", "text", ""),
-    ("notes", "Notes", "text", ""),
+    ("notes", "Notes", "notes", ""),
     ("internal_reference", "Internal reference", "text", ""),
     ("tags", "Additional tag", "text", ""),
 )
@@ -74,6 +76,8 @@ def check_direct_profiles(profiles):
                         or len(source) != len(set(source))):
                     raise ValueError("Choose distinct Plaid sources, with at least one for each required field.")
                 continue
+            if group == "notes":
+                group = "text"
             if group is None or not isinstance(source, str) or source not in DIRECT_SOURCES[group]:
                 raise ValueError("Choose a supported Plaid source for each Firefly field.")
         templates = profile.get("tag_templates", [])
@@ -114,7 +118,7 @@ def direct_overrides(tx, fields, description):
     return values
 
 
-def direct_payload_overrides(tx, profile, description):
+def direct_payload_overrides(tx, profile, description, *, cached_balance_at_import=""):
     fields = profile.get("fields", {})
     if profile.get("version") != 2:
         overrides = direct_overrides(tx, {k: v for k, v in fields.items() if v != OMIT_COUNTERPARTY}, description)
@@ -133,8 +137,10 @@ def direct_payload_overrides(tx, profile, description):
 
     lines = []
     for source in fields.get("notes", []):
-        if value := direct_source(tx, source, reported_description):
-            label = DIRECT_SOURCES["text"][source].removesuffix(" (when provided)")
+        value = (cached_balance_at_import if source == CACHED_BALANCE_SOURCE
+                 else direct_source(tx, source, reported_description))
+        if value:
+            label = DIRECT_SOURCES["notes"][source].removesuffix(" (when provided)")
             lines.append(f"{label}: {value}")
     if lines:
         overrides["notes"] = "\n".join(lines)[:TEXT_LIMITS["notes"]]

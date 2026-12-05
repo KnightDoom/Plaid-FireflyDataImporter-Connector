@@ -115,7 +115,7 @@ class Worker:
         def deliver_batch(batch):
             nonlocal delivery_status
             delivery_status = "failed"
-            self.deliver(connection, profile, batch, run_id, guard)
+            self.deliver(connection, profile, batch, run_id, guard, balances_fetched_at=balances_fetched_at)
             delivery_status = "dry_run" if profile.get("dry_run", True) else "success"
 
         try:
@@ -145,6 +145,7 @@ class Worker:
             report("Refreshing account metadata from Plaid.")
             guard()
             metadata = account_metadata(self.client.call("/accounts/get", {"access_token": connection["access_token"]}))
+            balances_fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             guard()
             connection["metadata"] = metadata
             with self.db.connect() as conn:
@@ -312,7 +313,7 @@ class Worker:
             raise DeliveryError("PROFILE_INCOMPLETE", "The account export directory must be a real directory inside EXPORT_ROOT.")
         return path
 
-    def deliver(self, connection, profile, batch, run_id, guard):
+    def deliver(self, connection, profile, batch, run_id, guard, *, balances_fetched_at=None):
         guard()
         added, modified, removed, cursor = self.db.decrypt(batch["payload"])
         mappings = connection["config"].get("accounts", {})
@@ -418,6 +419,7 @@ class Worker:
                         LOG.warning("Run %d cannot deliver to Firefly. Save the Firefly URL and API token in the profile.", run_id)
                         raise DeliveryError("PROFILE_INCOMPLETE", "Save the Firefly URL and API token in the profile.")
                     tags = []
+                    cached_balance = ""
                     if mode == "direct":
                         try:
                             tags = firefly_tags(connection["config"].get("firefly_tag_templates", []), values)
@@ -427,13 +429,18 @@ class Worker:
                         values["ACCOUNT_NAME"] = (mapping.get("firefly_account_name")
                             or account_metadata_by_id.get(account_id, {}).get("name")
                             or aliases.get(account_id) or account_id)
+                        balances = account_metadata_by_id.get(account_id, {}).get("balances") or {}
+                        if balances_fetched_at and (current_balance := balances.get("current")) is not None:
+                            currency = balances.get("iso_currency_code") or balances.get("unofficial_currency_code")
+                            amount = f"{current_balance} {currency}" if currency else str(current_balance)
+                            cached_balance = f"{amount} (fetched {balances_fetched_at})"
                     # CSV ledger marks commit together. A crash after file publication
                     # before this commit replays the identical batch filename/content.
                     store_class = CsvDeliveryStore if mode == "importer" else Store
                     with requests.Session() as session, store_class(self.db.path) as store:
                         firefly = Firefly(session, profile.get("firefly_url", ""), profile.get("firefly_token", ""),
                                           tags=tags, direct_profiles=profile.get("direct_profiles"), direct_tag_values=values,
-                                          lease_guard=guard)
+                                          cached_balance_at_import=cached_balance, lease_guard=guard)
                         item = {"key": connection["key"], "access_token": connection["access_token"], "accounts": {account_id: mapping}}
                         delivered, review = process_item(item, store, session, firefly, exporter,
                             "", "", HOSTS[self.client.environment], dry_run, updates=local,

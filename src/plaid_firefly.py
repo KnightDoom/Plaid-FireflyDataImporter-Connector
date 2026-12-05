@@ -342,13 +342,14 @@ class Store:
 
 class Firefly:
     def __init__(self, session: requests.Session, base_url: str, token: str, *, tags=(), direct_profiles=None,
-                 direct_tag_values=None, lease_guard=None):
+                 direct_tag_values=None, cached_balance_at_import="", lease_guard=None):
         self.session = session
         self.url = base_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         self.tags = tags
         self.direct_profiles = direct_profiles or {}
         self.direct_tag_values = direct_tag_values
+        self.cached_balance_at_import = cached_balance_at_import
         self.lease_guard = lease_guard
         self.known_tags: set[str] | None = None
 
@@ -433,7 +434,8 @@ class Firefly:
             profile = self.direct_profiles.get(profile_name)
             if profile is None:
                 raise DeliveryError("PROFILE_INCOMPLETE", "The assigned Direct Mode Profile does not exist.", external_id=ext_id)
-            overrides, missing = direct_payload_overrides(tx, profile, counterparty)
+            overrides, missing = direct_payload_overrides(
+                tx, profile, counterparty, cached_balance_at_import=self.cached_balance_at_import)
             if missing:
                 raise DirectSourceError(missing, ext_id)
             counterparty = (None if profile.get("fields", {}).get("counterparty") == OMIT_COUNTERPARTY

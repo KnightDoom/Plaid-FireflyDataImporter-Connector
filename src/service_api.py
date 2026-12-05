@@ -38,10 +38,25 @@ class PlaidFailure(Exception):
         super().__init__(code)
 
 
-def plaid_failure_reference(error):
-    code = error.code if isinstance(error.code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", error.code) else "PLAID_ERROR"
+class LinkPreparationError(ValueError):
+    def __init__(self, code, message, status=400):
+        self.code, self.status = code, status
+        super().__init__(message)
+
+
+def plaid_error_code(error):
+    return error.code if isinstance(error.code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", error.code) else "PLAID_ERROR"
+
+
+def plaid_request_id(error):
     request_id = error.request_id
-    reference = f" Plaid request ID: {request_id}." if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id) else ""
+    return request_id if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id) else ""
+
+
+def plaid_failure_reference(error):
+    code = plaid_error_code(error)
+    request_id = plaid_request_id(error)
+    reference = f" Plaid request ID: {request_id}." if request_id else ""
     return f"({code}).{reference}"
 
 
@@ -229,7 +244,14 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
                         LOG.warning("Admin request %s: could not save audit entry. %s", reference, sqlite_error_detail(error))
             elif response.status_code >= 400:
                 route = request.url_rule.rule if request.url_rule else "unmatched route"
-                LOG.warning("Admin request %s: %s returned HTTP %d.", reference, route, response.status_code)
+                detail = g.get("link_failure")
+                LOG.warning("Admin request %s: %s returned HTTP %d.%s", reference, route, response.status_code,
+                            f" {detail}" if detail else "")
+                if detail:
+                    try:
+                        db.audit("link_start_failed", f"{reference} · HTTP {response.status_code} · {detail}", timeout=1)
+                    except sqlite3.Error as error:
+                        LOG.warning("Admin request %s: could not save audit entry. %s", reference, sqlite_error_detail(error))
         return response
 
     @app.before_request
@@ -259,9 +281,15 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
         from werkzeug.exceptions import HTTPException
         if isinstance(error, HTTPException):
             return jsonify(error=g.get("connection_detail", error.name)), error.code
+        if isinstance(error, LinkPreparationError):
+            g.link_failure = f"{error.code}. {error}"
+            return jsonify(error=str(error), code=error.code), error.status
         if isinstance(error, PlaidFailure):
             if g.get("connection_operation"):
                 g.connection_detail = f"Plaid request failed {plaid_failure_reference(error)}"
+            if g.get("preparing_link"):
+                g.link_failure = f"Plaid could not prepare Link {plaid_failure_reference(error)}"
+                return jsonify(error=g.link_failure, code=plaid_error_code(error), request_id=plaid_request_id(error)), 502
             return jsonify(error=error.code, request_id=error.request_id), 502
         if isinstance(error, MigrationError):
             return jsonify(error=str(error)), 409 if isinstance(error, MigrationConflict) else 400
@@ -635,16 +663,33 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
 
     @app.post("/api/link/start")
     def link_start():
-        data = body()
-        profile_id, key = identifier(data["profile"]), identifier(data["key"])
-        db.profile(profile_id)
+        g.preparing_link = True
+        from werkzeug.exceptions import BadRequest
+        try:
+            data = body()
+        except (ValueError, BadRequest):
+            raise LinkPreparationError("LINK_INPUT_INVALID", "Prepare Link requires a JSON object. Reload the dashboard and try again.") from None
+        try:
+            profile_id = identifier(data.get("profile"))
+        except ValueError:
+            raise LinkPreparationError("LINK_PROFILE_INVALID", "Select a saved connector profile before preparing Link.") from None
+        try:
+            key = identifier(data.get("key"))
+        except ValueError:
+            raise LinkPreparationError("LINK_BANK_KEY_INVALID", "Use 1–80 letters, digits, underscores or hyphens for the bank key.") from None
+        with db.connect() as conn:
+            if not conn.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone():
+                raise LinkPreparationError("LINK_PROFILE_MISSING", "The selected profile no longer exists. Refresh and select a saved profile.")
         update = bool(data.get("update"))
         countries = data.get("countries", ["CA", "US"])
-        if not isinstance(countries, list) or not countries or not set(countries) <= {"US", "CA"}:
-            raise ValueError("US/CA only.")
-        days = int(data.get("days", 90))
+        if not isinstance(countries, list) or not countries or any(country not in ("US", "CA") for country in countries):
+            raise LinkPreparationError("LINK_COUNTRY_INVALID", "Select Canada, the United States, or both.")
+        try:
+            days = int(data.get("days", 90))
+        except (TypeError, ValueError, OverflowError):
+            days = 0
         if not 1 <= days <= 730:
-            raise ValueError("Invalid history length.")
+            raise LinkPreparationError("LINK_HISTORY_INVALID", "Enter a transaction history length from 1 to 730 days.")
         existing = None
         try:
             existing = db.connection(key)
@@ -652,17 +697,25 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             pass
         if update:
             if not existing or existing["profile"] != profile_id or existing["environment"] != client.environment or existing["status"] == "disconnected":
-                raise ValueError("Existing connection required.")
+                raise LinkPreparationError("LINK_RENEWAL_UNAVAILABLE",
+                                           "To renew access, select Renew authorization on a linked bank in this profile.")
         elif existing:
-            raise ValueError("Bank key already exists; use update mode.")
+            message = ("That bank key belongs to a disconnected record. Enter a new bank key to link the bank again."
+                       if existing["status"] == "disconnected" else
+                       "That bank key is already in use. Enter a unique key, or use Renew authorization on the existing bank.")
+            raise LinkPreparationError("LINK_BANK_KEY_IN_USE", message)
         now = time.time()
-        receiver_url = webhook_url()
+        try:
+            receiver_url = webhook_url()
+        except ValueError:
+            raise LinkPreparationError("LINK_WEBHOOK_REQUIRED", "Configure PLAID_WEBHOOK_URL with the public HTTPS webhook URL.") from None
         session_id = secrets.token_urlsafe(24)
         with db.connect(True) as conn:
             # One open Link session per profile avoids racing duplicate exchanges.
             conn.execute("UPDATE link_sessions SET state='expired',completed=?,token='' WHERE expires<? AND state IN ('creating','ready','retry','exchanging')", (now, now))
             if conn.execute("SELECT 1 FROM link_sessions WHERE profile=? AND state IN ('creating','ready','exchanging') AND expires>?", (profile_id, now)).fetchone():
-                raise ValueError("Close/cancel the existing session before preparing another.")
+                raise LinkPreparationError("LINK_SESSION_OPEN",
+                                           "This profile already has a Link session in progress. Close it in the original tab or wait for it to expire.")
             conn.execute("INSERT INTO link_sessions(id,profile,bank_key,mode,state,created,expires,token,allow_duplicate) VALUES (?,?,?,?,?,?,?,?,?)",
                 (session_id, profile_id, key, "update" if update else "new", "creating", now, now + (1800 if update else 14400), "", int(bool(data.get("allow_duplicate")))))
         payload = {"user": {"client_user_id": profile_id}, "client_name": "Firefly Connector",
@@ -676,9 +729,16 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
                 payload[field] = os.environ[variable]
         try:
             result = client.call("/link/token/create", payload)
-        except Exception:
+        except Exception as error:
+            configuration_error = isinstance(error, (ValueError, OSError))
+            code = (plaid_error_code(error) if isinstance(error, PlaidFailure)
+                    else "LINK_PLAID_CONFIGURATION" if configuration_error else "LINK_PREPARATION_FAILED")
             with db.connect() as conn:
-                conn.execute("UPDATE link_sessions SET state='failed',completed=?,token='' WHERE id=?", (time.time(), session_id))
+                conn.execute("UPDATE link_sessions SET state='failed',completed=?,token='',error_code=? WHERE id=?",
+                             (time.time(), code, session_id))
+            if configuration_error:
+                raise LinkPreparationError(code, "Could not read the server’s Plaid configuration. Check the credentials for the selected environment.",
+                                           500 if isinstance(error, OSError) else 400) from None
             raise
         with db.connect() as conn:
             conn.execute("UPDATE link_sessions SET state='ready',token=? WHERE id=?", (db.encrypt(result["link_token"]), session_id))

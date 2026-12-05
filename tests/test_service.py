@@ -307,6 +307,45 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("external_id", response.json["error"])
         self.assertEqual(self.plaid.calls, [])
 
+    def test_prepare_link_validation_reports_safe_reason_and_audit_reference(self):
+        self.setup_bank()
+        path = "/api/link/start"
+        request = {"profile": "person-one", "key": "new-bank"}
+        fixtures = [
+            ({**request, "profile": "missing"}, "LINK_PROFILE_MISSING", "selected profile no longer exists"),
+            ({**request, "key": "private/invalid-key"}, "LINK_BANK_KEY_INVALID", "for the bank key"),
+            ({**request, "countries": ["CA", {}]}, "LINK_COUNTRY_INVALID", "Canada, the United States"),
+            ({**request, "days": 731}, "LINK_HISTORY_INVALID", "from 1 to 730 days"),
+            ({**request, "key": "bank-one"}, "LINK_BANK_KEY_IN_USE", "already in use"),
+            ({**request, "update": True}, "LINK_RENEWAL_UNAVAILABLE", "Renew authorization"),
+        ]
+        with patch.dict(os.environ, {"PLAID_WEBHOOK_URL": "invalid"}):
+            response = self.post(path, request)
+        self.assertEqual(response.json["code"], "LINK_WEBHOOK_REQUIRED")
+        prepared = self.post(path, request)
+        self.assertEqual(prepared.status_code, 200)
+        fixtures.append(({**request, "key": "another-bank"}, "LINK_SESSION_OPEN", "original tab"))
+        with self.assertLogs("connector.api", level="WARNING") as logs:
+            for data, code, message in fixtures:
+                with self.subTest(code=code):
+                    response = self.post(path, data)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json["code"], code)
+                    self.assertIn(message, response.json["error"])
+                    reference = response.headers["X-Request-ID"]
+                    self.assertIn(reference, logs.output[-1])
+                    self.assertIn(code, logs.output[-1])
+                    event = self.db.snapshot()["audit"][0]
+                    self.assertEqual(event["action"], "link_start_failed")
+                    self.assertIn(reference, event["target"])
+        self.assertNotIn("private/invalid-key", "\n".join(logs.output))
+        self.assertEqual(self.post(f"/api/link/{prepared.json['id']}/event", {"event": "EXIT"}).status_code, 200)
+        with patch.object(self.plaid, "call", side_effect=PlaidFailure("INVALID_LINK_CUSTOMIZATION", "synthetic-request")):
+            response = self.post(path, request)
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("synthetic-request", response.json["error"])
+        self.assertEqual(self.db.snapshot()["link_sessions"][0]["error_code"], "INVALID_LINK_CUSTOMIZATION")
+
     def test_link_exchange_update_and_token_boundaries(self):
         session_id = self.setup_bank()
         snapshot = self.admin.get("/api/state", base_url=BASE).get_data(as_text=True)
@@ -851,6 +890,44 @@ class ServiceTests(unittest.TestCase):
         firefly = Firefly(Mock(), "http://firefly.test", "synthetic", direct_profiles={"daily": profile})
         with self.assertRaisesRegex(SyncError, "DIRECT_DATE_MISSING"):
             firefly.transaction_payload({**TX, "date": ""}, account, "synthetic")
+
+    def test_direct_balance_note_uses_the_cached_account_snapshot(self):
+        self.setup_bank()
+        direct = {"daily": {"version": 2, "fields": {"description": ["name"], "date": ["date"],
+                                                   "notes": ["payment_channel", "cached_balance_at_import"]}}}
+        self.assertEqual(self.post("/api/profiles", {"id": "person-one", "config": {
+            "mode": "direct", "dry_run": False, "firefly_url": "http://firefly.test",
+            "firefly_token": "synthetic-token", "direct_profiles": direct}}).status_code, 200)
+        self.plaid.updates = [([
+            {**TX, "payment_channel": "in store"}, {**TX, "transaction_id": "second"},
+            {**TX, "transaction_id": "third", "account_id": "savings"},
+        ], [], [], "cursor-balance")]
+        original_call = self.plaid.call
+
+        def plaid_call(path, data):
+            if path == "/accounts/get":
+                return {"accounts": [
+                    {"account_id": "checking", "balances": {"current": 0, "iso_currency_code": "CAD"}},
+                    {"account_id": "savings", "balances": {"current": None, "iso_currency_code": "CAD"}},
+                ]}
+            return original_call(path, data)
+
+        lookup, written = Mock(status_code=200), Mock(ok=True)
+        lookup.json.return_value = {"data": []}
+        written.json.return_value = {"data": {"id": "1"}}
+        with patch.object(self.plaid, "call", side_effect=plaid_call) as plaid:
+            self.assertEqual(self.post("/api/connections/bank-one/action", {"action": "accounts"}).status_code, 200)
+            account = {"firefly_account_id": 7, "currency": "CAD", "direct_profile": "daily"}
+            self.assertEqual(self.post("/api/connections/bank-one/configure", {"accounts": {
+                "checking": account, "savings": {**account, "firefly_account_id": 8}}}).status_code, 200)
+            plaid.reset_mock()
+            with patch("requests.Session.get", return_value=lookup), patch("requests.Session.post", return_value=written) as post:
+                self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
+        self.assertEqual([call.args[0] for call in plaid.call_args_list], ["/item/get", "/accounts/get"])
+        first, second, third = [call.kwargs["json"]["transactions"][0] for call in post.call_args_list]
+        self.assertRegex(second["notes"], r"^Cached balance at import: 0 CAD \(fetched \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$")
+        self.assertEqual(first["notes"], f"Payment channel: in store\n{second['notes']}")
+        self.assertNotIn("notes", third)
 
     def test_atomic_csv_marks_rollback_before_commit(self):
         with self.assertRaises(RuntimeError):
