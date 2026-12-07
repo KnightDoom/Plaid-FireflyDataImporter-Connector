@@ -4,12 +4,14 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from plaid_firefly import (BalanceHistoryExporter, CsvExporter, Store, SyncError, check_importer_profile,
                           render_importer_csv, process_item)
+from export_format import cursor_hash
 
 
 CHEQUING = {
@@ -69,19 +71,29 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(rows[1][-2], '-30.22')
 
     def test_writes_csv_to_bank_destination(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch('plaid_firefly.datetime', wraps=datetime) as clock:
             exporter = CsvExporter({'plaid-card': tmp}, {'visa-card': CARD})
             account = {'importer_profile': 'visa-card', 'name': 'Visa'}
-            output = exporter.write('plaid-card', 'checking', [transaction('22.95')], account, 'cursor-1')
+            account_id = 'checking-1234567890'
+            clock.now.return_value = datetime(2026, 12, 5, tzinfo=timezone.utc)
+            output = exporter.write('plaid-card', account_id, [transaction('22.95')], account, 'cursor-1')
             self.assertEqual(output.parent, Path(tmp))
+            self.assertEqual(output.name,
+                             f'plaid-2026-12-05-plaid-card-1234567890-visa-card-{cursor_hash("cursor-1")}-{cursor_hash(account_id)}.csv')
             self.assertIn(b'11/08/2026', output.read_bytes())
             self.assertNotIn(b'Posted', output.read_bytes())
             config = output.with_suffix('.json')
             self.assertEqual(config.read_text(), '{"test_importer": "credit-card"}')
-            same_output = exporter.write('plaid-card', 'checking', [transaction('22.95')], account, 'cursor-1')
+            clock.now.return_value = datetime(2026, 12, 6, tzinfo=timezone.utc)
+            same_output = exporter.write('plaid-card', account_id, [transaction('22.95')], account, 'cursor-1')
             self.assertEqual(output, same_output)
             self.assertEqual(len(list(Path(tmp).glob('*.csv'))), 1)
             self.assertEqual(len(list(Path(tmp).glob('*.json'))), 1)
+            same_suffix = exporter.write('plaid-card', 'savings-1234567890', [transaction('22.95')], account, 'cursor-1')
+            self.assertNotEqual(same_suffix, output)
+            aliased = exporter.write('plaid-card', account_id, [transaction('22.95')], account, 'cursor-2', account_alias='Daily Card')
+            self.assertIn('plaid-2026-12-06-plaid-card-Daily_Card-visa-card-', aliased.name)
+            self.assertTrue(aliased.with_suffix('.json').is_file())
 
     def test_mapped_account_preserves_legacy_csv_order_and_disables_old_account_mapping(self):
         profile = {**CHEQUING, 'importer_config': {

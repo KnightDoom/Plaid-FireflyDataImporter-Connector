@@ -94,18 +94,27 @@ class PipelineTests(unittest.TestCase):
             writer = BalanceHistoryExporter({"bank1": str(destination)})
             accounts = [
                 {"account_id": "checking", "type": "depository", "subtype": "checking",
-                 "balances": {"current": 123.45, "iso_currency_code": "CAD"}},
+                 "balances": {"current": 123.45, "iso_currency_code": "CAD"},
+                 "account_alias": "Everyday", "firefly_balance": "0.00", "firefly_currency_code": "USD",
+                 "firefly_balance_fetched_at": "2026-11-17T03:00:01Z"},
                 {"account_id": "savings", "type": "depository", "subtype": "savings",
                  "balances": {"current": 678.90, "iso_currency_code": "CAD"}},
             ]
-            writer.write("bank1", "2026-11-16T03:00:00Z", accounts, {"checking": 2, "savings": 1})
+            history = destination / "Balance History"
+            history.mkdir(parents=True)
+            (history / "account-checking.txt").write_text(
+                "Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions\n"
+                "2026-11-16T03:00:00Z,123.45,CAD,depository,checking,2\n",
+                encoding="utf-8",
+            )
             writer.write("bank1", "2026-11-17T03:00:00Z", accounts, {"checking": 0, "savings": 3})
 
             checking = (destination / "Balance History" / "account-checking.txt").read_text()
             self.assertEqual(checking.splitlines(), [
-                "Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions",
-                "2026-11-16T03:00:00Z,123.45,CAD,depository,checking,2",
-                "2026-11-17T03:00:00Z,123.45,CAD,depository,checking,0",
+                "Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions,"
+                "Account Alias,Firefly Balance,Firefly Currency Code,Firefly Balance Fetched At",
+                "2026-11-16T03:00:00Z,123.45,CAD,depository,checking,2,,,,",
+                "2026-11-17T03:00:00Z,123.45,CAD,depository,checking,0,Everyday,0.00,USD,2026-11-17T03:00:01Z",
             ])
             self.assertTrue((destination / "Balance History" / "account-savings.txt").exists())
 

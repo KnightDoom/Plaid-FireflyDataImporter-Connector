@@ -235,6 +235,18 @@ docker compose up -d admin webhook worker</pre></details>
           <label>Dismiss routine notifications after (seconds)<input id="settings-notice-duration" type="number" min="0" max="120" step="1" required>
             <span class="help">Use 0 to keep cards open until you close them. Errors and active runs stay open.</span></label>
         </div>
+        <fieldset>
+          <legend>Scheduled bank sync</legend>
+          <label class="check"><input id="settings-cron-enabled" type="checkbox">Enable the sync schedule</label>
+          <div class="grid">
+            <label>Cron expression<input id="settings-cron-expression" spellcheck="false" maxlength="120" required>
+              <span class="help">Minute, hour, day of month, month, day of week. <code>0 3 * * *</code> runs daily at 3:00.</span></label>
+            <label>Schedule time zone<input id="settings-cron-timezone" spellcheck="false" maxlength="100" required>
+              <span class="help">Use an IANA time zone such as <code>UTC</code> or <code>America/New_York</code>.</span></label>
+          </div>
+          <p id="settings-cron-next" class="help"></p>
+          <p class="help">Turn on scheduled sync for each participating bank in Accounts &amp; mappings.</p>
+        </fieldset>
         <button>Save settings</button>
       </form>
     </section>

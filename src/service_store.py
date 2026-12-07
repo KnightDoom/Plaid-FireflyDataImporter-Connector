@@ -10,8 +10,11 @@ import re
 import secrets
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from croniter import CroniterError, croniter
 from cryptography.fernet import Fernet
 from export_format import cursor_hash
 from plaid_firefly import Store
@@ -22,6 +25,26 @@ SETTING_LIMITS = {
     "history_days": (90, 7, 3650),
     "notification_seconds": (8, 0, 120),
 }
+CRON_DEFAULTS = {"cron_enabled": False, "cron_expression": "0 3 * * *", "cron_timezone": "UTC"}
+
+
+def next_cron_run(settings, after):
+    expression = settings["cron_expression"]
+    if (not isinstance(expression, str) or len(expression) > 120 or len(expression.split()) != 5
+            or not re.fullmatch(r"[0-9A-Za-z*/,\- ]+", expression)
+            or re.search(r"(?<![A-Za-z])[HR](?![A-Za-z])", expression, re.IGNORECASE)):
+        raise ValueError("Enter a five-field cron expression such as 0 3 * * *.")
+    timezone = settings["cron_timezone"]
+    if not isinstance(timezone, str) or not timezone or len(timezone) > 100:
+        raise ValueError("Enter an IANA time zone such as UTC or America/New_York.")
+    try:
+        zone = ZoneInfo(timezone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError("Enter an IANA time zone such as UTC or America/New_York.") from None
+    try:
+        return croniter(expression, datetime.fromtimestamp(after, zone)).get_next(float)
+    except CroniterError:
+        raise ValueError("Enter a valid five-field cron expression with a future occurrence.") from None
 
 
 class DatabaseKeyError(ValueError):
@@ -80,6 +103,7 @@ class Database:
                     environment TEXT NOT NULL, item_id TEXT NOT NULL, institution_id TEXT,
                     institution_name TEXT NOT NULL, token TEXT NOT NULL, config TEXT NOT NULL,
                     metadata TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                    scheduled_sync INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'linked', created REAL NOT NULL,
                     UNIQUE(environment, item_id));
                 CREATE TABLE IF NOT EXISTS link_sessions (
@@ -151,7 +175,8 @@ class Database:
             for column, declaration in (("replay_job_id", "INTEGER"), ("replay_start", "TEXT")):
                 if column not in batch_columns:
                     db.execute(f"ALTER TABLE batches ADD COLUMN {column} {declaration}")
-            for table, columns in (("jobs", {"triggered_at": "REAL", "cancel_requested": "REAL"}),
+            for table, columns in (("connections", {"scheduled_sync": "INTEGER NOT NULL DEFAULT 0"}),
+                                   ("jobs", {"triggered_at": "REAL", "cancel_requested": "REAL"}),
                                    ("runs", {"sync_status": "TEXT", "delivery_status": "TEXT", "attempt": "INTEGER"}),
                                    ("account_runs", {"review_external_id": "TEXT", "diagnostic": "TEXT", "failed_transaction": "TEXT"})):
                 existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -201,22 +226,50 @@ class Database:
     def settings(self, conn):
         row = conn.execute("SELECT value FROM service_meta WHERE key='settings'").fetchone()
         defaults = {key: limits[0] for key, limits in SETTING_LIMITS.items()}
-        return {**defaults, **(json.loads(row["value"]) if row else {})}
+        return {**defaults, **CRON_DEFAULTS, "cron_next_run": None, **(json.loads(row["value"]) if row else {})}
+
+    @staticmethod
+    def _write_settings(conn, settings):
+        conn.execute("""INSERT INTO service_meta(key,value) VALUES ('settings',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (json.dumps(settings),))
 
     def update_settings(self, changes):
-        if not changes or changes.keys() - SETTING_LIMITS.keys():
+        if not isinstance(changes, dict) or not changes or changes.keys() - (SETTING_LIMITS.keys() | CRON_DEFAULTS.keys()):
             raise ValueError("Choose supported service settings.")
-        for key, value in changes.items():
+        for key in changes.keys() & SETTING_LIMITS.keys():
+            value = changes[key]
             _, minimum, maximum = SETTING_LIMITS[key]
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ValueError(f"{key.replace('_', ' ').capitalize()} must be an integer from {minimum} to {maximum}.")
+        if "cron_enabled" in changes and type(changes["cron_enabled"]) is not bool:
+            raise ValueError("Choose whether to enable scheduled sync.")
         with self.connect(True) as conn:
-            settings = {**self.settings(conn), **changes}
-            conn.execute("""INSERT INTO service_meta(key,value) VALUES ('settings',?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (json.dumps(settings),))
+            previous = self.settings(conn)
+            settings = {**previous, **changes}
+            if isinstance(settings["cron_expression"], str):
+                settings["cron_expression"] = " ".join(settings["cron_expression"].split())
+            if isinstance(settings["cron_timezone"], str):
+                settings["cron_timezone"] = settings["cron_timezone"].strip()
+            if any(settings[key] != previous[key] for key in CRON_DEFAULTS):
+                next_run = next_cron_run(settings, time.time())
+                settings["cron_next_run"] = next_run if settings["cron_enabled"] else None
+            self._write_settings(conn, settings)
             conn.execute("INSERT INTO audit(at,action,target) VALUES (?,'save_settings',?)",
                          (time.time(), ", ".join(sorted(changes))))
         return settings
+
+    def _queue_scheduled_syncs(self, conn, now):
+        settings = self.settings(conn)
+        due = settings["cron_next_run"]
+        if not settings["cron_enabled"] or due is None or due > now:
+            return
+        conn.execute("""INSERT INTO jobs(bank_key,trigger,available,triggered_at)
+            SELECT key,'scheduled_sync',?,? FROM connections
+            WHERE enabled=1 AND scheduled_sync=1 AND status!='disconnected'
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE bank_key=connections.key AND state IN ('queued','running'))
+            ORDER BY key""", (now, due))
+        settings["cron_next_run"] = next_cron_run(settings, now)
+        self._write_settings(conn, settings)
 
     def profile(self, profile_id):
         with self.connect() as db:
@@ -262,6 +315,7 @@ class Database:
                     AND status IN ('running','interrupted_restore')""", (now, job["id"], job["attempts"]))
                 self.finish_cancelled_job(db, job)
             db.execute("UPDATE jobs SET state='queued',lease_token=NULL WHERE state='running' AND lease_until<?", (now,))
+            self._queue_scheduled_syncs(db, now)
             row = db.execute("""SELECT jobs.* FROM jobs JOIN connections ON connections.key=jobs.bank_key
                 WHERE jobs.state='queued' AND available<=? AND connections.enabled=1
                 AND connections.status!='disconnected' ORDER BY available,id LIMIT 1""", (now,)).fetchone()

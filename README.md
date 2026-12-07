@@ -119,22 +119,24 @@ SQLite, for example:
 
 ```sh
 sqlite3 ./config/state.sqlite \
-  'SELECT pulled_at, item_key, account_id, current_balance, available_balance, currency_code, account_type, account_subtype FROM balance_snapshots ORDER BY pulled_at;'
+  'SELECT pulled_at, item_key, account_id, account_alias, current_balance, available_balance, currency_code, firefly_balance, firefly_currency_code, firefly_balance_fetched_at, account_type, account_subtype FROM balance_snapshots ORDER BY pulled_at;'
 ```
 
-The recorded balance is Plaid's current balance at pull time. If a pull
+The `Balance` column records Plaid's current balance at pull time. If a pull
 contains several transactions, they share that pull's snapshot; the worker
 does not claim an exact historical balance after each individual transaction.
 
 Each balance-history text file contains:
 
 ```text
-Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions
-2026-11-16T03:00:00Z,1234.56,CAD,credit,credit card,3
+Pull Time,Balance,Currency Code,Account Type,Account Subtype,New Transactions,Account Alias,Firefly Balance,Firefly Currency Code,Firefly Balance Fetched At
+2026-11-16T03:00:00Z,1234.56,CAD,credit,credit card,3,Everyday,1200.00,CAD,2026-11-16T03:00:01Z
 ```
 
 `Account Type` and `Account Subtype` come from Plaid. `New Transactions` counts
 new posted transactions selected for import during that pull for the account.
+The Firefly balance is captured from the mapped account during the same run.
+The entry retains the alias configured when it was recorded.
 Pending, ignored, date-filtered, and already-seen transactions are not counted.
 
 See [`.env.example`](.env.example) for a non-secret template. Do not commit

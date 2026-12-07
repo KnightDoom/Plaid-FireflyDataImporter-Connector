@@ -4,3 +4,5 @@ waitress==3.0.2
 cryptography==48.0.1
 PyJWT[crypto]==2.15.1
 portalocker==3.2.0
+croniter==7.0.0
+tzdata==2026.6

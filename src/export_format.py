@@ -3,10 +3,11 @@ import hashlib
 import re
 from datetime import datetime, timezone
 
-DEFAULT_FILENAME = "plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv"
+DEFAULT_FILENAME = "plaid-%EXPORT_DATE%-%BANK_KEY%-%ACCOUNT_ALIAS_OR_ID_LAST10%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv"
 DEFAULT_CSV_TAG = "%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%"
 CONNECTION_EXPORT_FIELDS = ("account_aliases", "cursor_hash_override", "export_filename_template", "firefly_tag_templates")
 FIELDS = {"BANK_KEY", "BANK_NAME", "ACCOUNT_ID", "ACCOUNT_NAME", "ACCOUNT_ALIAS", "IMPORTER_PROFILE", "CURSOR_HASH", "DATE", "TIME", "BATCH_ID"}
+FILENAME_FIELDS = {"EXPORT_DATE", "ACCOUNT_ALIAS_OR_ID_LAST10"}
 TOKEN = re.compile(r"%([A-Z][A-Z0-9_]*)%", re.IGNORECASE)
 CSV_TAG_TOKEN = re.compile(r"%%|" + TOKEN.pattern, TOKEN.flags)
 
@@ -28,8 +29,8 @@ def validate_template(template, *, filename=False, escape_percent=False, extra_f
             or any(not character.isprintable() for character in template)):
         raise ValueError("Enter a non-empty template with printable characters within the length limit.")
     pattern = CSV_TAG_TOKEN if escape_percent else TOKEN
-    if any(field and field.upper() not in FIELDS and field.upper() not in extra_fields
-           for field in pattern.findall(template)) or "%" in pattern.sub("", template):
+    allowed = FIELDS.union(extra_fields, FILENAME_FIELDS if filename else ())
+    if any(field and field.upper() not in allowed for field in pattern.findall(template)) or "%" in pattern.sub("", template):
         hint = " Use %% to pass a percent sign through to Data Importer." if escape_percent else ""
         raise ValueError("Use supported placeholders such as %DATE% and %CURSOR_HASH%." + hint)
     if filename and not re.fullmatch(r"[A-Za-z0-9._ -]+", TOKEN.sub("X", template)):
@@ -53,9 +54,13 @@ def expand_template(template, values, *, pattern=TOKEN):
     return pattern.sub(lambda match: values[match[1].upper()] if match[1] else "%", template).strip()
 
 
-def export_filename(template, values):
+def export_filename(template, values, *, account_alias=None, export_date=None):
     validate_template(template, filename=True)
-    stem = expand_template(template, values)
+    stem = expand_template(template, {
+        **values,
+        "EXPORT_DATE": export_date or datetime.now(timezone.utc).date().isoformat(),
+        "ACCOUNT_ALIAS_OR_ID_LAST10": account_alias or values.get("ACCOUNT_ID", "")[-10:],
+    })
     if stem.lower().endswith(".csv"):
         stem = stem[:-4]
     return path_component(stem)[:200] + ".csv"

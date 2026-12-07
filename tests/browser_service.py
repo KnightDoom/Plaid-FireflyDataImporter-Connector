@@ -66,6 +66,11 @@ def main():
             return {"data": [{"id": account_id, "attributes": {"name": name, "currency_code": currency, "current_balance": "88.99"}}],
                     "meta": {"pagination": {"total_pages": 2}}}
 
+        @firefly.get("/api/v1/accounts/7")
+        def checking_balance():
+            assert flask_request.headers["Authorization"] == "Bearer synthetic-firefly-token"
+            return {"data": {"id": "7", "attributes": {"current_balance": "88.99", "currency_code": "CAD"}}}
+
         firefly_server = make_server("127.0.0.1", 0, firefly, threaded=True, request_handler=QuietHandler)
         firefly_url = f"http://127.0.0.1:{firefly_server.server_port}"
         services = (server, webhook, firefly_server)
@@ -219,13 +224,21 @@ def main():
                 worker.run_once()
                 page.locator("#refresh").click()
                 expect(page.locator("[data-account='checking']")).to_be_visible()
+                scheduled_sync = page.get_by_label("Enable scheduled sync for this bank")
+                expect(scheduled_sync).not_to_be_checked()
+                scheduled_sync.check()
+                expect(page.locator("#status")).to_contain_text("Scheduled sync enabled for this bank")
+                assert database.connection("bank-one")["scheduled_sync"]
+                scheduled_sync.uncheck()
+                expect(page.locator("#status")).to_contain_text("Scheduled sync disabled for this bank")
+                assert not database.connection("bank-one")["scheduled_sync"]
                 page.get_by_role("button", name="Load Firefly accounts").click()
                 expect(page.locator("#status")).to_contain_text("Loaded 2 Firefly asset account")
                 page.get_by_role("combobox", name="Firefly asset account").select_option("7")
                 expect(page.locator("[data-firefly]")).to_have_value("7")
                 expect(page.locator("[data-firefly-name]")).to_have_value("Test Checking")
                 expect(page.get_by_label("Export directory")).to_have_value(str(Path("/exports").resolve() / "bank-one"))
-                expect(page.get_by_label("CSV filename format")).to_have_value("plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv")
+                expect(page.get_by_label("CSV filename format")).to_have_value("plaid-%EXPORT_DATE%-%BANK_KEY%-%ACCOUNT_ALIAS_OR_ID_LAST10%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv")
                 tag = page.get_by_label("CSV import tag")
                 expect(tag).to_have_value("%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%")
                 tag.press("End")
@@ -375,7 +388,11 @@ def main():
                     exported_row = next(csv.reader(handle, delimiter=";"))
                 assert exported_row[fields.index("firefly_account_id")] == "7"
                 assert exported_row[fields.index("firefly_account_name")] == "Test Checking"
-                assert "browser-hash" in (account_dir / "balance-history.txt").read_text(encoding="utf-8")
+                with (account_dir / "balance-history.txt").open(newline="", encoding="utf-8") as handle:
+                    snapshot = next(csv.DictReader(handle))
+                assert snapshot["Cursor Hash"] == "browser-hash"
+                assert snapshot["Account Alias"] == "Everyday"
+                assert snapshot["Firefly Balance"] == "88.99"
                 cancel_id = database.enqueue("bank-one", "test_cancel_running")
                 fetch_blocked, release_fetch = threading.Event(), threading.Event()
 
@@ -686,9 +703,15 @@ def main():
                 page.locator("#settings-retry-delay").fill("25")
                 page.locator("#settings-retention").fill("120")
                 page.locator("#settings-notice-duration").fill("0")
+                page.get_by_label("Enable the sync schedule").check()
+                page.get_by_label("Cron expression").fill("30 4 * * 1-5")
+                page.get_by_label("Schedule time zone").fill("America/New_York")
                 page.get_by_role("button", name="Save settings").click()
                 expect(page.locator("#status")).to_contain_text("Settings saved")
-                assert database.snapshot()["settings"]["job_retries"] == 2
+                expect(page.locator("#settings-cron-next")).to_contain_text("Next scheduled run")
+                settings = database.snapshot()["settings"]
+                assert settings["job_retries"] == 2
+                assert (settings["cron_expression"], settings["cron_timezone"]) == ("30 4 * * 1-5", "America/New_York")
                 page.get_by_role("button", name="Import, export & maintenance", exact=True).click()
                 expect(page.locator("#retention-days")).to_have_value("120")
                 page.evaluate("() => { for (let i = 1; i <= 35; i++) status('Test notification ' + i); }")

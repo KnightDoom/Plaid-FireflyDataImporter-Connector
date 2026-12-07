@@ -400,7 +400,8 @@ class Worker:
                             values["ACCOUNT_NAME"] = (mapping.get("firefly_account_name")
                                 or account_metadata_by_id.get(account_id, {}).get("name")
                                 or aliases.get(account_id) or account_id)
-                            filename = export_filename(connection["config"].get("export_filename_template", DEFAULT_FILENAME), values)
+                            filename = export_filename(connection["config"].get("export_filename_template", DEFAULT_FILENAME),
+                                                       values, account_alias=aliases.get(account_id))
                             custom_tag = csv_import_tag(mapping.get("csv_custom_tag"), values)
                             def reserve_output():
                                 return self.reserve_export(batch["id"], account_id, account_dir, filename, values["CURSOR_HASH"])
@@ -497,12 +498,23 @@ class Worker:
             if not dry_run and account_id in account_metadata_by_id and not error and account_status != "awaiting_mapping":
                 guard()
                 self.checked_export_path(account_dir / "balance-history.txt")
-                balance = [account_metadata_by_id[account_id]]
                 batch_hash = values["CURSOR_HASH"]
+                balance = dict(account_metadata_by_id[account_id])
                 with Store(self.db.path) as store:
-                    store.record_balance_snapshots(connection["key"], pulled_at, cursor, balance, batch_hash=batch_hash)
+                    details = store.balance_snapshot_details(connection["key"], account_id, pulled_at)
+                    if details is None:
+                        details = {"account_alias": aliases.get(account_id)}
+                        if account_id not in ignored and profile.get("firefly_url") and profile.get("firefly_token"):
+                            with requests.Session() as session:
+                                firefly = Firefly(session, profile["firefly_url"], profile["firefly_token"])
+                                details.update(firefly.balance_snapshot(mapping))
+                        guard()
+                        balance.update(details)
+                        store.record_balance_snapshots(connection["key"], pulled_at, cursor, [balance], batch_hash=batch_hash)
+                    else:
+                        balance.update(details)
                 BalanceHistoryExporter({connection["key"]: str(destination)}).write(
-                    connection["key"], pulled_at, balance, {account_id: counts["delivered"]},
+                    connection["key"], pulled_at, [balance], {account_id: counts["delivered"]},
                     batch_hash=batch_hash, account_directories={account_id: account_dir})
             count_label = "would deliver" if dry_run else "delivered"
             self.record_progress(run_id, f"{account_label}: {account_status.replace('_', ' ')} in "

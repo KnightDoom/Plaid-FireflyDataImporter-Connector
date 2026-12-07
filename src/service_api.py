@@ -576,7 +576,7 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
     def connection_action(key):
         data = body()
         action = data.get("action")
-        if action in ("sync", "replay", "disconnect", "accounts", "balance", "webhook"):
+        if action in ("sync", "schedule", "replay", "disconnect", "accounts", "balance", "webhook"):
             g.connection_operation = (action, identifier(key))
         connection = db.connection(key)
         if connection["environment"] != client.environment:
@@ -592,6 +592,18 @@ def create_admin(database=None, plaid=None, origin=None, password_hash=None, oid
             if job is None:
                 return connection_rejection("Enable this connection before requesting a sync.", 400)
             return jsonify(job_id=job)
+        if action == "schedule":
+            scheduled = data.get("enabled")
+            if type(scheduled) is not bool:
+                return connection_rejection("Choose whether to enable scheduled sync for this bank.", 400)
+            with db.connect(True) as conn:
+                updated = conn.execute("UPDATE connections SET scheduled_sync=? WHERE key=? AND status!='disconnected'",
+                                       (int(scheduled), key))
+                if not updated.rowcount:
+                    return connection_rejection("This connection is already disconnected.", 409)
+                conn.execute("INSERT INTO audit(at,action,target) VALUES (?,?,?)",
+                             (time.time(), "enable_scheduled_sync" if scheduled else "disable_scheduled_sync", key))
+            return jsonify(scheduled_sync=scheduled)
         if action == "replay":
             start = data.get("start_date", "")
             try:

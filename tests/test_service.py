@@ -10,8 +10,10 @@ import tempfile
 import time
 import unittest
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -243,6 +245,44 @@ class ServiceTests(unittest.TestCase):
             job = self.db.job_detail(next_job)["job"]
             self.assertEqual((job["state"], job["attempts"]), ("failed", 1))
 
+    def test_cron_schedules_only_opted_in_banks_without_existing_jobs(self):
+        self.setup_bank()
+        worker = Worker(self.db, self.plaid, self.root / "exports")
+        self.assertTrue(worker.run_once())
+        schedule = "/api/connections/bank-one/action"
+        self.assertFalse(self.db.connection("bank-one")["scheduled_sync"])
+        self.assertEqual(self.post(schedule, {"action": "schedule", "enabled": "true"}).status_code, 400)
+        self.assertTrue(self.post(schedule, {"action": "schedule", "enabled": True}).json["scheduled_sync"])
+        with self.db.connect(True) as conn:
+            conn.executemany("""INSERT INTO connections(key,profile,environment,item_id,institution_name,token,config,metadata,enabled,scheduled_sync,created)
+                SELECT ?,profile,environment,?,institution_name,token,config,metadata,?,?,created FROM connections WHERE key='bank-one'""",
+                [("opted-out", "item-2", 1, 0), ("paused", "item-3", 0, 1), ("busy", "item-4", 1, 1)])
+            busy_job = self.db.enqueue("busy", "manual", conn)
+            conn.execute("UPDATE jobs SET available=available+864000 WHERE id=?", (busy_job,))
+        for invalid in ({"cron_expression": "* * * * * *"}, {"cron_expression": "0 0 31 2 *"},
+                        {"cron_timezone": "invalid"}, {"cron_enabled": 1}):
+            self.assertEqual(self.post("/api/settings", invalid).status_code, 400)
+        settings = self.post("/api/settings", {"cron_enabled": True, "cron_expression": "0 3 * * *",
+                                             "cron_timezone": "America/New_York"}).json["settings"]
+        first = settings["cron_next_run"]
+        self.assertEqual(datetime.fromtimestamp(first, ZoneInfo("America/New_York")).hour, 3)
+        self.assertEqual(self.post("/api/settings", {"history_days": 30}).json["settings"]["cron_next_run"], first)
+        with patch("service_store.time.time", return_value=first - 1):
+            self.assertFalse(worker.run_once())
+        resumed = first + 2 * 86400
+        with patch("service_store.time.time", return_value=resumed):
+            self.assertTrue(Worker(self.db, self.plaid, self.root / "exports").run_once())
+            self.assertFalse(worker.run_once())
+        snapshot = self.db.snapshot()
+        scheduled = [job for job in snapshot["jobs"] if job["trigger"] == "scheduled_sync"]
+        self.assertEqual([(job["bank_key"], job["state"]) for job in scheduled], [("bank-one", "done")])
+        self.assertGreater(snapshot["settings"]["cron_next_run"], resumed)
+        self.assertFalse(self.post(schedule, {"action": "schedule", "enabled": False}).json["scheduled_sync"])
+        with patch("service_store.time.time", return_value=snapshot["settings"]["cron_next_run"]):
+            self.assertFalse(worker.run_once())
+        self.assertEqual(self.post(schedule, {"action": "sync"}).status_code, 200)
+        self.assertIsNone(self.post("/api/settings", {"cron_enabled": False}).json["settings"]["cron_next_run"])
+
     def test_unverified_firefly_response_logs_failure_without_response_values(self):
         session = Mock()
         session.get.return_value = Mock(status_code=200)
@@ -399,19 +439,27 @@ class ServiceTests(unittest.TestCase):
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT cursor FROM cursors WHERE item_key='bank-one'").fetchone()[0], "cursor-1")
             self.assertEqual(conn.execute("SELECT count(*) FROM batches WHERE state='pending'").fetchone()[0], 1)
+            batch_created = conn.execute("SELECT created FROM batches WHERE state='pending'").fetchone()[0]
         self.assertEqual(self.db.snapshot()["runs"][0]["status"], "awaiting_configuration")
-        self.configure()
+        self.assertEqual(self.post("/api/connections/bank-one/configure", {"accounts": {
+            "checking": {"firefly_account_id": 7, "currency": "CAD", "importer_profile": "standard"}},
+            "account_aliases": {"checking": "Everyday"}}).status_code, 200)
         # Restart objects against the same encrypted database.
         worker = Worker(Database(self.db.path, self.db.key.decode()), self.plaid, self.root / "exports")
-        worker.run_once()
+        export_time = datetime.fromtimestamp(batch_created, timezone.utc) + timedelta(days=1)
+        with patch("export_format.datetime", wraps=datetime) as clock:
+            clock.now.return_value = export_time
+            worker.run_once()
         files = list((self.root / "exports").rglob("*.csv"))
         self.assertEqual(len(files), 1)
+        export_date = export_time.date().isoformat()
+        self.assertEqual(files[0].name, f"plaid-{export_date}-bank-one-Everyday-standard-{cursor_hash('cursor-1')}.csv")
         sidecar = json.loads(files[0].with_suffix(".json").read_text(encoding="utf-8"))
         self.assertEqual(sidecar["default_account"], 7)
         self.assertEqual(sidecar["roles"], ["date_transaction", "amount", "external-id", "account-id", "_ignore"])
         self.assertEqual(sidecar["do_mapping"], [False] * 5)
         self.assertTrue(sidecar["add_import_tag"])
-        self.assertEqual(sidecar["custom_tag"], "Test Bank-checking-plaid-di-import-%date%@%time%")
+        self.assertEqual(sidecar["custom_tag"], "Test Bank-Everyday-plaid-di-import-%date%@%time%")
         self.assertEqual(self.db.profile("person-one")["config"]["importer_profiles"], IMPORTER)
         with files[0].open(newline="", encoding="utf-8") as handle:
             row = next(csv.DictReader(handle))
@@ -441,9 +489,10 @@ class ServiceTests(unittest.TestCase):
         response.json.return_value = {"data": [{"id": "7", "attributes": {
             "name": "Firefly Household", "currency_code": "CAD",
         }}]}
-        with patch("requests.Session.get", return_value=response) as get:
+        with patch("requests.Session.get", side_effect=[response, Mock(status_code=503)]) as get:
             Worker(self.db, self.plaid, self.root / "exports").run_once()
-        get.assert_called_once()
+        self.assertEqual([call.args[0] for call in get.call_args_list],
+                         ["http://firefly.test/api/v1/accounts", "http://firefly.test/api/v1/accounts/7"])
         export, = (self.root / "exports").rglob("*.csv")
         with export.open(newline="", encoding="utf-8") as handle:
             row = next(csv.DictReader(handle))
@@ -779,7 +828,7 @@ class ServiceTests(unittest.TestCase):
         tags_page.json.return_value = {"data": [], "meta": {"pagination": {"total_pages": 2}}}
         next_tags_page.json.return_value = {"data": [{"attributes": {"tag": "Daily", "date": "2020-01-01"}}]}
         written.json.return_value = {"data": {"id": "1"}}
-        def firefly_get(url, *, params, **kwargs):
+        def firefly_get(url, *, params=None, **kwargs):
             if url.endswith("/api/v1/tags"):
                 return {1: tags_page, 2: next_tags_page}[params["page"]]
             return lookup
@@ -957,6 +1006,7 @@ class ServiceTests(unittest.TestCase):
         destination = Mock()
         destination.find.side_effect = firefly_ids.get
         destination.store.side_effect = create
+        destination.balance_snapshot.return_value = {}
         worker = Worker(self.db, self.plaid, self.root / "exports")
         missing = "plaid:bank-one:tx-1"
         removal = {"transaction_id": "removed", "account_id": "checking"}
@@ -1009,6 +1059,8 @@ class ServiceTests(unittest.TestCase):
                 self.ids, self.created, self.fail = {}, [], True
             def find(self, ext_id):
                 return self.ids.get(ext_id)
+            def balance_snapshot(self, mapping):
+                return {}
             def store(self, tx, mapping, ext_id):
                 if tx["transaction_id"] == "tx-2" and self.fail:
                     raise SyncError("synthetic failure")
@@ -1258,6 +1310,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.db.connection("bank-one")["profile"], "person-one")
         self.assertEqual(self.post("/api/profiles", {"id": "person-two", "config": {
             "mode": "importer", "dry_run": False, "importer_profiles": IMPORTER,
+            "firefly_url": "http://firefly.test", "firefly_token": "synthetic-token",
         }}).status_code, 200)
         self.assertEqual(self.post("/api/connections/second-bank/configure", {
             "accounts": {"savings": {"firefly_account_id": 12, "firefly_account_name": "USD Savings",
@@ -1267,10 +1320,13 @@ class ServiceTests(unittest.TestCase):
         }).status_code, 200)
         savings = {**TX, "transaction_id": "savings-tx", "account_id": "savings", "iso_currency_code": "USD"}
         self.plaid.updates = [([savings], [], [], "second-cursor")]
+        firefly = Mock(status_code=200)
+        firefly.json.return_value = {"data": {"attributes": {"current_balance": "450.25", "currency_code": "USD"}}}
         with patch.object(self.plaid, "call", side_effect=[
             {"item": {"item_id": "item-two", "error": None}}, {"accounts": second["metadata"]},
-        ]):
+        ]), patch("requests.Session.get", return_value=firefly) as get:
             worker.run_once()
+        self.assertEqual([call.args[0] for call in get.call_args_list], ["http://firefly.test/api/v1/accounts/12"])
         folder = self.root / "exports" / "second-bank"
         balance = folder / "account_savings_Reserve" / "balance-history.txt"
         export = balance.parent / f"Reserve-standard-{cursor_hash('second-cursor')}.csv"
@@ -1280,7 +1336,17 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(row["Firefly account ID"], "12")
         self.assertEqual(row["Firefly account name"], "USD Savings")
         self.assertEqual(json.loads(export.with_suffix(".json").read_text())["default_account"], 12)
-        self.assertIn(cursor_hash("second-cursor"), balance.read_text(encoding="utf-8"))
+        with balance.open(newline="", encoding="utf-8") as handle:
+            snapshot = next(csv.DictReader(handle))
+        self.assertEqual(snapshot["Cursor Hash"], cursor_hash("second-cursor"))
+        self.assertEqual(snapshot["Account Alias"], "Reserve")
+        self.assertEqual(snapshot["Firefly Balance"], "450.25")
+        self.assertEqual(snapshot["Firefly Currency Code"], "USD")
+        self.assertGreaterEqual(snapshot["Firefly Balance Fetched At"], snapshot["Pull Time"])
+        with Store(self.db.path) as store:
+            self.assertEqual(store.db.execute("""SELECT account_alias, firefly_balance, firefly_currency_code, firefly_balance_fetched_at
+                FROM balance_snapshots WHERE item_key='second-bank' AND account_id='savings'""").fetchone(),
+                ("Reserve", "450.25", "USD", snapshot["Firefly Balance Fetched At"]))
         self.assertFalse(list((folder / "account_card_Credit").glob("*.csv")))
 
     def test_disconnect_revokes_and_cancels_without_removing_history(self):

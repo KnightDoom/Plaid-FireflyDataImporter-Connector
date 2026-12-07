@@ -315,10 +315,22 @@ Jobs retry transient failures up to eight attempts with capped backoff/jitter.
 Configuration/reauthorization failures require an admin action rather than a
 busy retry loop. Queue a new sync after fixing one.
 
-Normal updates come from webhooks. After receiver downtime use **Queue recovery
-sync for all enabled banks** once; there is no silent scheduled live polling.
-Pending jobs survive restarts. Operate one worker by default. SQLite is suitable
-for this single-host deployment, not a multi-host horizontally scaled service.
+Normal updates come from webhooks. After receiver downtime, **Queue recovery
+sync for all enabled banks** can catch up immediately. Pending jobs survive
+restarts. Operate one worker by default. This SQLite deployment is designed for
+a single host.
+
+To run syncs on a schedule, open **Settings → Scheduled bank sync**, enter a
+five-field cron expression and IANA time zone, enable the schedule, and save.
+For example, `0 3 * * *` in `America/New_York` runs daily at 3 a.m. Eastern
+time. In **Profiles & accounts → Accounts & mappings**, turn on **Enable
+scheduled sync for this bank** for each participating connection. Both switches
+default to off. The worker queues a normal sync for opted-in banks with imports
+enabled and skips banks that already have a queued or running job. After
+downtime, the worker queues at most one catch-up sync per eligible bank.
+Turning off scheduling stops future scheduled jobs from being queued. Manual
+and webhook syncs still run, and queued or running jobs can be cancelled in
+**Activity & results**.
 
 To pull one bank manually, select its profile in **Profiles & accounts** and
 click **Sync now** under that bank in **Accounts & mappings**. Make sure the
@@ -342,12 +354,25 @@ Under **Accounts & mappings**, set aliases that are unique within the bank
 regardless of case. New CSV/JSON pairs and `balance-history.txt` files go under
 `<bank export directory>/account_<account ID>_<alias>/`; a blank alias omits
 the last part of the folder name. Configure Data Importer to pick up files in
-the account subfolders. Each balance history entry includes the cursor hash.
+the account subfolders. Each balance history entry includes the cursor hash
+and the account alias configured when the entry was recorded. For mapped
+accounts with Firefly credentials, it captures the Firefly balance, currency,
+and lookup time after the worker delivers transactions or publishes the CSV.
+In importer mode, this can precede the import into Firefly. Firefly fields
+are blank when the balance is unavailable or the row predates this feature.
+
+By default, the CSV and its matching JSON use the same filename stem, such as
+`plaid-2026-12-05-bank-one-Everyday-standard-a1b2c3d4e5f67890.csv` and its `.json`
+counterpart. The date is the UTC date the connector first exports the files. The account portion uses the
+saved alias when available. Otherwise it uses the last 10 characters of the
+Plaid account ID, or the entire ID if it is shorter.
 
 **CSV filename format** and **Direct Firefly tags (one per line)** support
-`%DATE%` (UTC YYYY-MM-DD), `%TIME%` (UTC HH-MM-SS), `%CURSOR_HASH%`,
+`%DATE%` (UTC batch date), `%TIME%` (UTC batch time), `%CURSOR_HASH%`,
 `%IMPORTER_PROFILE%`, `%ACCOUNT_ALIAS%`, `%ACCOUNT_ID%`, `%BANK_KEY%`, and
-`%BATCH_ID%`. An unset account alias falls back to the account ID in templates.
+`%BATCH_ID%`. Filename templates also support `%EXPORT_DATE%` (UTC YYYY-MM-DD)
+and `%ACCOUNT_ALIAS_OR_ID_LAST10%`.
+An unset account alias falls back to the account ID in templates.
 The connector adds the CSV extension when omitted and adds a batch suffix if
 the target name already exists. Direct Firefly tags apply to new transactions.
 Check **Override cursor hash in exports and tags** to edit the hash. The field

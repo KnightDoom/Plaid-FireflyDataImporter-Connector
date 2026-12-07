@@ -150,7 +150,7 @@ const defaultImporterColumns = importerFields.map(([field, header]) =>
   field === "constant" ? {field, header, value:"Plaid connector"} : {field, header});
 const fireflyAccountFields = ["firefly_account_id", "firefly_account_name"];
 const defaultCsvTag = "%BANK_NAME%-%ACCOUNT_ALIAS%-plaid-di-import-%%date%%@%%time%%";
-const defaultCsvFilename = "plaid-%BANK_KEY%-%ACCOUNT_ID%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv";
+const defaultCsvFilename = "plaid-%EXPORT_DATE%-%BANK_KEY%-%ACCOUNT_ALIAS_OR_ID_LAST10%-%IMPORTER_PROFILE%-%CURSOR_HASH%.csv";
 const fireflyDelimiters = {comma:",", semicolon:";", tab:"\t"};
 const fireflyDateTokens = {Y:"%Y", y:"%y", m:"%m", d:"%d", M:"%b", F:"%B", D:"%a", l:"%A", H:"%H", h:"%I", i:"%M", s:"%S", A:"%p", O:"%z"};
 const fireflyColumnRoles = {date:"date_transaction", authorized_date:"date_process", description:"description",
@@ -431,7 +431,7 @@ function messageWithReference(message, reference) {
 }
 async function action(button, fn) {
   button.disabled = true;
-  const label = button.textContent.trim();
+  const label = button.textContent.trim() || button.labels?.[0]?.textContent.trim();
   try {
     const result = await fn();
     if (state) logDebug(label, result === false ? "cancelled" : "completed");
@@ -978,6 +978,7 @@ async function refresh(resetEditor = false, {activityOnly = false, background = 
     }
     state = snapshot;
     applyRetentionDefault(state.settings);
+    renderScheduleNextRun(state.settings);
     if (!state.profiles.some(p => p.id === selected)) selected = state.profiles[0]?.id || "";
     $("profile-select").innerHTML = state.profiles.length ? state.profiles.map(p => `<option value="${escape(p.id)}">${escape(p.name)} (${escape(p.id)})</option>`).join("") : '<option value="">Create your first profile</option>';
     $("profile-select").value = selected;
@@ -1012,13 +1013,15 @@ function renderBanks() {
     const override = bank.config.cursor_hash_override || "";
     section.innerHTML = `<h3>${escape(bank.institution_name)} · ${escape(bank.key)}</h3><p class="help">${escape(bank.environment)} · Item ${escape(bank.item_id)} · <span class="status-label">${isErrorCode(bank.status) || bank.status === "needs_reauthorization" ? errorCodeMarkup(bank.status) : escape(bank.status)}</span></p>
       <label class="check"><input type="checkbox" data-enabled ${bank.enabled ? "checked" : ""}>Enable imports for this connection</label>
+      <label class="check"><input type="checkbox" data-scheduled-sync ${bank.scheduled_sync ? "checked" : ""}
+        aria-description="Use the sync schedule configured in Settings when imports are enabled for this bank.">Enable scheduled sync for this bank</label>
       <label>Export directory<input data-destination value="${escape(bank.config.destination || bank.default_export_directory)}" aria-description="Choose a directory beneath the server’s EXPORT_ROOT or clear the field to restore the default."></label>
       <details class="bank-delivery-settings"><summary>Export, tags &amp; recovery</summary>
         <div class="grid">
           <label>CSV filename format<input data-filename-template maxlength="200" value="${escape(bank.config.export_filename_template || defaultCsvFilename)}" aria-description="Edit the filename format or clear it to restore the default."></label>
           <label>Direct Firefly tags (one per line)<textarea data-tag-templates rows="2" spellcheck="false" placeholder="plaid-%ACCOUNT_ALIAS%${"\n"}import-%DATE%">${escape((bank.config.firefly_tag_templates || []).join("\n"))}</textarea></label>
         </div>
-        <p class="help">Templates support <code>%BANK_NAME%</code>, <code>%ACCOUNT_NAME%</code>, <code>%DATE%</code>, <code>%TIME%</code>, <code>%CURSOR_HASH%</code>, <code>%IMPORTER_PROFILE%</code>, <code>%ACCOUNT_ALIAS%</code>, <code>%ACCOUNT_ID%</code>, <code>%BANK_KEY%</code> and <code>%BATCH_ID%</code>. Date and time use UTC.</p>
+        <p class="help">Templates support <code>%BANK_NAME%</code>, <code>%ACCOUNT_NAME%</code>, <code>%DATE%</code>, <code>%TIME%</code>, <code>%CURSOR_HASH%</code>, <code>%IMPORTER_PROFILE%</code>, <code>%ACCOUNT_ALIAS%</code>, <code>%ACCOUNT_ID%</code>, <code>%BANK_KEY%</code> and <code>%BATCH_ID%</code>. CSV filenames also support <code>%EXPORT_DATE%</code> and <code>%ACCOUNT_ALIAS_OR_ID_LAST10%</code>. Date and time use UTC.</p>
         <label class="check"><input type="checkbox" data-override-hash${override ? " checked" : ""}>Override cursor hash in exports and tags</label>
         <label data-cursor-override-field${override ? "" : " hidden"}>Cursor hash override<input data-cursor-override maxlength="64" spellcheck="false" value="${escape(override || bank.cursor_hash || "")}"><span class="help">Current derived hash: ${escape(bank.cursor_hash || "Unavailable until the first live sync")}. Plaid’s saved sync cursor stays in place.</span></label>
         <label>Recovery start date<input data-replay-start type="date" value="${escape(profile.config.import_start_date || "")}"></label>
@@ -1055,6 +1058,16 @@ function renderBanks() {
       toolbar.append(b);
     }
     const path = `/api/connections/${encodeURIComponent(bank.key)}`;
+    const scheduledSync = section.querySelector("[data-scheduled-sync]");
+    scheduledSync.onchange = () => action(scheduledSync, async () => {
+      try {
+        const result = await api(path + "/action", {action:"schedule", enabled:scheduledSync.checked});
+        bank.scheduled_sync = result.scheduled_sync;
+        status(bank.scheduled_sync ? "Scheduled sync enabled for this bank." : "Scheduled sync disabled for this bank.");
+      } finally {
+        scheduledSync.checked = Boolean(bank.scheduled_sync);
+      }
+    });
     const overrideCheckbox = section.querySelector("[data-override-hash]");
     const overrideField = section.querySelector("[data-cursor-override]");
     overrideCheckbox.onchange = () => { section.querySelector("[data-cursor-override-field]").hidden = !overrideCheckbox.checked; };
@@ -1869,13 +1882,28 @@ function applyRetentionDefault(settings) {
   input.defaultValue = settings.history_days;
   if (untouched) input.value = settings.history_days;
 }
+function renderScheduleNextRun(settings) {
+  const next = settings.cron_next_run;
+  $("settings-cron-next").textContent = next ? `Next scheduled run (your time): ${date(next)}` : "The saved schedule is off.";
+}
+function renderServiceSettings(settings) {
+  for (const [key, id] of Object.entries(settingsFields)) $(id).value = settings[key];
+  $("settings-cron-enabled").checked = settings.cron_enabled;
+  $("settings-cron-expression").value = settings.cron_expression;
+  $("settings-cron-timezone").value = settings.cron_timezone;
+  renderScheduleNextRun(settings);
+}
 $("service-settings-form").onsubmit = event => {
   event.preventDefault();
   action(event.submitter, async () => {
     const changes = Object.fromEntries(Object.entries(settingsFields).map(([key, id]) => [key, $(id).valueAsNumber]));
+    changes.cron_enabled = $("settings-cron-enabled").checked;
+    changes.cron_expression = $("settings-cron-expression").value;
+    changes.cron_timezone = $("settings-cron-timezone").value;
     const {settings} = await api("/api/settings", changes);
     state.settings = settings;
     applyRetentionDefault(settings);
+    renderServiceSettings(settings);
     status("Settings saved.");
   });
 };
@@ -1887,7 +1915,7 @@ function showView(view) {
     button.classList.toggle("active", active);
   }
   if (view === "settings" && state?.settings) {
-    for (const [key, id] of Object.entries(settingsFields)) $(id).value = state.settings[key];
+    renderServiceSettings(state.settings);
   }
 }
 function loadActivityView() {
